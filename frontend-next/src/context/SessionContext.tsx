@@ -38,8 +38,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
     if (loading) {
         return (
-            <div className="flex items-center justify-center h-screen w-screen bg-[#0f172a] text-slate-400 font-mono text-sm">
-                <div className="animate-pulse">Restoring secure session...</div>
+            <div className="flex flex-col items-center justify-center gap-4 h-screen w-screen bg-bg-base">
+                <span className="relative inline-flex h-3 w-3" aria-hidden="true">
+                    <span className="absolute inset-0 rounded-full bg-accent animate-lh-ping" />
+                    <span className="relative h-3 w-3 rounded-full bg-accent" />
+                </span>
+                <p className="font-mono text-[12px] tracking-[0.16em] uppercase text-ink-muted">Restoring secure session…</p>
             </div>
         )
     }

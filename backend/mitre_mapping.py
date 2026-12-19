@@ -271,6 +271,7 @@ PATH_TYPE_TECHNIQUES = {
     "rbcd_abuse":                    ["T1550.003", "T1187"],
     "gpo_abuse":                     ["T1484.001", "T1098"],
     "asrep_roast":                   ["T1558.004", "T1110"],
+    "dcsync_rights":                 ["T1003.006", "T1003"],
 }
 
 
@@ -317,3 +318,9 @@ def get_techniques_for_path(path_edges: list, path_type: str = "", extra: list =
 def format_technique_badge(technique: dict) -> str:
     """Format a technique for display."""
     return f"{technique['id']} — {technique['name']}"
+
+# ── Baseline hardening findings ──────────────────────────────────────────────
+from hardening_remediation import HARDENING_TECHNIQUES, HARDENING_FINDING_TECHNIQUES  # noqa: E402
+for _tid, _tech in HARDENING_TECHNIQUES.items():
+    MITRE_TECHNIQUES.setdefault(_tid, _tech)
+FINDING_TO_TECHNIQUES.update(HARDENING_FINDING_TECHNIQUES)

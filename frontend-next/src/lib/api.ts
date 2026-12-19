@@ -15,6 +15,19 @@ export type {
     Summary,
     SessionData,
     ScanHistoryEntry,
+    Walkthrough,
+    WalkthroughStep,
+    StepEvent,
+    ChokepointItem,
+    ChokepointPlanStep,
+    ChokepointResult,
+    SimulationResult,
+    SimulatedPath,
+    Posture,
+    RiskBreakdown,
+    AttackSimulation,
+    AttackTechnique,
+    SimulatedEvent,
 } from '@/types'
 
 import type {
@@ -24,6 +37,10 @@ import type {
     ScanHistoryEntry,
     GraphData,
     Summary,
+    Walkthrough,
+    ChokepointResult,
+    SimulationResult,
+    AttackSimulation,
 } from '@/types'
 
 // ── Session ID storage (in-memory, not localStorage) ─────────────────────────
@@ -53,6 +70,13 @@ export const clearSessionId = () => { setSessionId(null) }
 
 // ── Core fetch ────────────────────────────────────────────────────────────────
 
+/** The API answers 401 + code "operator_auth_required" until the browser has logged in; show the access gate. */
+function notifyIfLocked(status: number, body: unknown) {
+    if (status === 401 && typeof window !== 'undefined' && (body as { code?: string } | null)?.code === 'operator_auth_required') {
+        window.dispatchEvent(new Event('lurkhound:auth-required'))
+    }
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     const resp = await fetch(`/api${path}`, {
         headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
@@ -60,6 +84,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     })
     if (!resp.ok) {
         const body = await resp.json().catch(() => ({ detail: resp.statusText }))
+        notifyIfLocked(resp.status, body)
         throw new Error(body?.detail ?? `HTTP ${resp.status}`)
     }
     return resp.json() as Promise<T>
@@ -117,11 +142,43 @@ export async function diffScans(id1: number, id2: number): Promise<Record<string
 
 // ── Phase 2: Shortest Path ────────────────────────────────────────────────────
 
-export async function getShortestPath(source: string, target: string): Promise<{
+export async function getShortestPath(source: string, target: string, mode: 'hops' | 'weighted' = 'hops'): Promise<{
     path: string[]; edges: { from: string; to: string; type: string; label: string }[];
-    length: number; message?: string
+    length: number; message?: string; mode?: string; cost?: number
 }> {
-    return apiFetch(`/path/${_sessionId}?source=${encodeURIComponent(source)}&target=${encodeURIComponent(target)}`)
+    return apiFetch(`/path/${_sessionId}?source=${encodeURIComponent(source)}&target=${encodeURIComponent(target)}&mode=${mode}`)
+}
+
+// ── Walkthrough, chokepoints & what-if simulation ────────────────────────────
+
+export async function getWalkthrough(index: number): Promise<Walkthrough> {
+    return apiFetch(`/walkthrough/${getSessionId()}?index=${index}`)
+}
+
+export async function downloadSigma(index: number): Promise<void> {
+    const resp = await fetch(`/api/walkthrough/${getSessionId()}/sigma?index=${index}`)
+    if (!resp.ok) throw new Error(`Detection rule export failed (${resp.status})`)
+    const blob = await resp.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `lurkhound_path_${index + 1}_detections.yml`
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url) }, 100)
+}
+
+export async function getChokepoints(): Promise<ChokepointResult> {
+    return apiFetch(`/chokepoints/${getSessionId()}`)
+}
+
+export async function getAttackSimulation(): Promise<AttackSimulation> {
+    return apiFetch(`/attack-sim/${getSessionId()}`)
+}
+
+export async function simulateFixes(fixes: string[]): Promise<SimulationResult> {
+    return apiFetch(`/simulate/${getSessionId()}`, { method: 'POST', body: JSON.stringify({ fixes }) })
 }
 
 // ── Phase 3: Report Export ────────────────────────────────────────────────────
@@ -151,6 +208,37 @@ export async function downloadReport(format: 'html' | 'json' = 'html'): Promise<
         console.error('Report download error:', err)
         alert('Failed to download report. Make sure the backend server is running.')
     }
+}
+
+export type ReportFormat = 'html' | 'pdf' | 'json'
+
+/** Fetch the assessment report for the current session. Throws with a readable message on failure. */
+export async function fetchReport(format: ReportFormat): Promise<Blob> {
+    const sid = getSessionId()
+    if (!sid) throw new Error('No scan is loaded.')
+    const resp = await fetch(`/api/report/${sid}?format=${format}`)
+    if (!resp.ok) {
+        let detail = resp.statusText
+        let body: unknown = null
+        try { body = await resp.json(); detail = (body as { detail?: string })?.detail || detail } catch { /* not JSON */ }
+        notifyIfLocked(resp.status, body)
+        throw new Error(resp.status === 501 ? detail : `The server could not build the report (${resp.status}). ${detail}`)
+    }
+    return resp.blob()
+}
+
+/** Download the report and return the file name it was saved under. */
+export async function saveReport(format: ReportFormat, domain?: string): Promise<string> {
+    const blob = await fetchReport(format)
+    const safe = (domain || 'domain').replace(/[^A-Za-z0-9._-]+/g, '_')
+    const stamp = new Date().toISOString().slice(0, 10)
+    const name = `LurkHound_${safe}_${stamp}.${format}`
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url; a.download = name; a.style.display = 'none'
+    document.body.appendChild(a); a.click()
+    setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url) }, 100)
+    return name
 }
 
 // ── Phase 3: BloodHound Export ────────────────────────────────────────────────
@@ -245,3 +333,91 @@ export async function downloadPDFReport(): Promise<void> {
     }
 }
 
+
+// ── Compliance, tiering, drift, attacker profiles (new features) ──────────────
+
+export type {
+    ComplianceReport,
+    ComplianceFramework,
+    ComplianceControl,
+    TieringReport,
+    TierObject,
+    TierViolation,
+    DriftReport,
+    DriftAlert,
+    AttackerProfile,
+    HardeningFixItem,
+} from '@/types'
+
+import type {
+    ComplianceReport,
+    TieringReport,
+    DriftReport,
+    AttackerProfile,
+} from '@/types'
+import type { AttackPath } from '@/types'
+
+/** Findings mapped onto ISO 27001 / NIST 800-53 / CIS v8 controls. */
+export async function getCompliance(): Promise<ComplianceReport> {
+    return apiFetch(`/compliance/${getSessionId()}`)
+}
+
+/** Tier 0/1/2 classification and tier-crossing attack paths. */
+export async function getTiering(): Promise<TieringReport> {
+    return apiFetch(`/tiering/${getSessionId()}`)
+}
+
+/** Available attacker profiles for path re-ranking. */
+export async function getProfiles(): Promise<{ profiles: AttackerProfile[] }> {
+    return apiFetch(`/profiles`)
+}
+
+/** Attack paths re-ranked for an attacker profile ('balanced' returns scan order). */
+export async function getRankedPaths(profile: string): Promise<{ attack_paths: AttackPath[]; count: number; profile: string }> {
+    return apiFetch(`/attack-paths/${getSessionId()}?profile=${encodeURIComponent(profile)}`)
+}
+
+/** Drift between the two most recent scans of the current domain. */
+export async function getLatestDrift(domain?: string): Promise<DriftReport> {
+    const q = domain ? `?domain=${encodeURIComponent(domain)}` : ''
+    return apiFetch(`/drift/latest${q}`)
+}
+
+/** Drift between two specific scans. */
+export async function getDriftBetween(id1: number, id2: number): Promise<DriftReport> {
+    return apiFetch(`/drift/${id1}/${id2}`)
+}
+
+/** Send a test notification to the configured Slack/Teams webhook. */
+export async function testDriftWebhook(): Promise<{ sent: boolean; error?: string }> {
+    return apiFetch(`/drift/webhook-test`, { method: 'POST' })
+}
+
+// ── SharpHound import ──────────────────────────────────────────────────────────
+
+/**
+ * Upload a SharpHound collection (.zip or JSON files). Goes through the Next.js proxy;
+ * if the proxy refuses a large body, retries straight against the backend on port 9000.
+ */
+export async function importSharpHound(files: File[]): Promise<{ session_id: string; summary: Summary }> {
+    const body = () => {
+        const fd = new FormData()
+        files.forEach(f => fd.append('files', f, f.name))
+        return fd
+    }
+    let resp: Response | null = null
+    try {
+        resp = await fetch('/api/import/sharphound', { method: 'POST', body: body() })
+    } catch { /* network/proxy error: fall through to the direct attempt */ }
+    if (!resp || resp.status === 413) {
+        resp = await fetch(`${window.location.protocol}//${window.location.hostname}:9000/api/import/sharphound`,
+            { method: 'POST', body: body(), credentials: 'include' })
+    }
+    const data = await resp.json().catch(() => ({ detail: resp?.statusText }))
+    if (!resp.ok) {
+        notifyIfLocked(resp.status, data)
+        throw new Error(data?.detail ?? `Import failed (${resp.status})`)
+    }
+    setSessionId(data.session_id)
+    return data
+}

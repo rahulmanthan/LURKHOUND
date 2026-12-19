@@ -4,7 +4,7 @@ Export session data to BloodHound-compatible JSON format.
 Import SharpHound JSON collection data.
 """
 import logging
-from typing import Dict, Any
+from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -124,83 +124,8 @@ def export_bloodhound(session_data: Dict[str, Any]) -> Dict:
     }
 
 
-def import_bloodhound(bh_data: Dict) -> Dict[str, Any]:
-    """Import BloodHound/SharpHound JSON and convert to internal format."""
-    data = bh_data.get("data", bh_data)  # Handle both wrapped and raw formats
-
-    users_raw = data.get("users", [])
-    groups_raw = data.get("groups", [])
-    computers_raw = data.get("computers", [])
-
-    users = []
-    for u in users_raw:
-        props = u.get("Properties", u.get("properties", {}))
-        users.append({
-            "dn": u.get("ObjectIdentifier", props.get("distinguishedname", "")),
-            "sam_account_name": props.get("samaccountname", props.get("name", "").split("@")[0]),
-            "display_name": props.get("displayname", ""),
-            "description": props.get("description", ""),
-            "object_type": "User",
-            "sid": u.get("ObjectIdentifier", ""),
-            "member_of": [m.get("ObjectIdentifier", m) if isinstance(m, dict) else m
-                          for m in u.get("MemberOf", [])],
-            "members": [],
-            "attributes": {
-                "is_disabled": not props.get("enabled", True),
-                "is_admin": props.get("admincount", False),
-                "has_spn": props.get("hasspn", False),
-                "is_asrep_roastable": props.get("dontreqpreauth", False),
-                "is_password_never_expires": props.get("pwdneverexpires", False),
-            }
-        })
-
-    groups = []
-    for g in groups_raw:
-        props = g.get("Properties", g.get("properties", {}))
-        groups.append({
-            "dn": g.get("ObjectIdentifier", props.get("distinguishedname", "")),
-            "sam_account_name": props.get("samaccountname", props.get("name", "").split("@")[0]),
-            "display_name": props.get("name", ""),
-            "description": props.get("description", ""),
-            "object_type": "Group",
-            "sid": g.get("ObjectIdentifier", ""),
-            "members": [m.get("ObjectIdentifier", m) if isinstance(m, dict) else m
-                        for m in g.get("Members", [])],
-            "member_of": [],
-            "attributes": {
-                "is_admin": props.get("admincount", False),
-            }
-        })
-
-    computers = []
-    for c in computers_raw:
-        props = c.get("Properties", c.get("properties", {}))
-        computers.append({
-            "dn": c.get("ObjectIdentifier", props.get("distinguishedname", "")),
-            "sam_account_name": props.get("samaccountname", props.get("name", "").split(".")[0]),
-            "display_name": props.get("name", ""),
-            "description": props.get("description", ""),
-            "object_type": "Computer",
-            "sid": c.get("ObjectIdentifier", ""),
-            "member_of": [m.get("ObjectIdentifier", m) if isinstance(m, dict) else m
-                          for m in c.get("MemberOf", [])],
-            "members": [],
-            "attributes": {
-                "operatingSystem": props.get("operatingsystem", ""),
-                "is_trusted_for_delegation": props.get("unconstraineddelegation", False),
-                "allowed_to_delegate_to": props.get("allowedtodelegate", []),
-                "userAccountControl": "0",
-            }
-        })
-
-    logger.info(f"Imported BloodHound data: {len(users)} users, {len(groups)} groups, {len(computers)} computers")
-    return {
-        "users": users,
-        "groups": groups,
-        "computers": computers,
-        "acls": [],
-        "gpos": [],
-        "ous": [],
-        "trusts": [],
-        "password_policies": [],
-    }
+def import_bloodhound(bh_data: Any) -> Dict[str, Any]:
+    """Import BloodHound / SharpHound JSON (one document, a list of documents, or the old combined shape)."""
+    from sharphound_import import import_documents
+    docs = bh_data if isinstance(bh_data, list) else [bh_data]
+    return import_documents([d for d in docs if isinstance(d, dict)])

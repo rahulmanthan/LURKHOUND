@@ -22,6 +22,9 @@ EDGE_WEIGHTS = {
     "HasPermission": 3,
 }
 
+# Well-known groups every account belongs to implicitly (pseudo node ids from acl_collect / SharpHound import)
+BROAD_PSEUDO_NODES = {"WELLKNOWN:S-1-1-0", "WELLKNOWN:S-1-5-11", "WELLKNOWN:S-1-5-32-545"}
+
 # High-value target name patterns
 HVT_PATTERNS = [
     "domain admins",
@@ -54,6 +57,53 @@ def _is_hvt(name: str) -> bool:
     return False
 
 
+def _add_gpo_control_edges(G: nx.DiGraph, ous: List[Dict], objects: List[Dict]) -> None:
+    """GPO -GPOControls-> every user/computer in an OU the GPO is linked to (sub-OUs included).
+
+    Only GPOs somebody holds rights over are in the graph, so this adds routes, not noise.
+    Block-inheritance on child OUs is not collected, so the reach can be overstated."""
+    gpo_nodes = {n for n, d in G.nodes(data=True) if d.get('object_type') == 'GPO'}
+    if not gpo_nodes:
+        return
+    for ou in ous:
+        ou_dn = str(ou.get('dn', '')).upper()
+        links = [str(l.get('dn', '')).upper() for l in ou.get('linked_gpos', []) or []]
+        links = [g for g in links if g in gpo_nodes]
+        if not ou_dn or not links:
+            continue
+        inside = [_get_node_id(o) for o in objects
+                  if str(o.get('dn', '')).upper().endswith(',' + ou_dn)]
+        for gpo in links:
+            for obj in inside:
+                if obj and obj in G and not G.has_edge(gpo, obj):
+                    G.add_edge(gpo, obj, edge_type="GPOControls", weight=3, label="GPOControls",
+                               evidence={"kind": "gplink", "object": ou.get('dn', ''), "attribute": "gPLink",
+                                         "value": gpo})
+
+
+def _add_trust_edges(G: nx.DiGraph, trusts: List[Dict]) -> None:
+    """Trusted domain -SIDHistoryTrust-> this domain, for trusts whose accounts can sign in here and
+    whose SID history is not filtered. A compromised trusted domain can then forge membership of
+    this domain's privileged groups."""
+    from trust_rules import lets_them_in
+    domains = [n for n, d in G.nodes(data=True) if d.get('object_type') == 'Domain']
+    if not domains:
+        return
+    for t in trusts:
+        if not (t.get('sid_history_allowed') and lets_them_in(t.get('trust_direction', ''))):
+            continue
+        partner = str(t.get('trust_partner') or t.get('name') or '').upper()
+        if not partner:
+            continue
+        node = f"TRUST:{partner}"
+        G.add_node(node, label=partner, sam=partner, object_type="ForeignDomain", dn=node, is_hvt=False)
+        for d in domains:
+            G.add_edge(node, d, edge_type="SIDHistoryTrust", weight=2, label="SIDHistoryTrust",
+                       trust_scope=t.get('trust_scope', ''),
+                       evidence={"kind": "attribute", "object": t.get('name', partner), "attribute": "trustAttributes",
+                                 "value": f"{t.get('trust_scope', '?')} trust, {t.get('trust_direction', '?')}, SID history not filtered"})
+
+
 def build_graph(normalized_data: Dict) -> nx.DiGraph:
     """
     Build the full permission graph from normalized AD data.
@@ -84,6 +134,8 @@ def build_graph(normalized_data: Dict) -> nx.DiGraph:
             is_disabled=user.get('attributes', {}).get('is_disabled', False),
             is_hvt=_is_hvt(user.get('sam_account_name', '')),
             has_spn=user.get('attributes', {}).get('has_spn', False),
+            spn_list=list(user.get('attributes', {}).get('servicePrincipalName', []) or []),
+            is_password_never_expires=user.get('attributes', {}).get('is_password_never_expires', False),
         )
 
     # Add group nodes
@@ -124,6 +176,13 @@ def build_graph(normalized_data: Dict) -> nx.DiGraph:
             allowed_to_delegate_to=comp.get('attributes', {}).get('allowed_to_delegate_to', []),
             has_rbcd=comp.get('attributes', {}).get('has_rbcd', False),
         )
+
+    # The domain itself: rights over it (DCSync, GenericAll) mean full compromise
+    for d in normalized_data.get('domains', []) or []:
+        node_id = str(d.get('dn', '')).upper()
+        if node_id and node_id not in G:
+            G.add_node(node_id, label=d.get('name', node_id), object_type="Domain", sam=d.get('name', node_id),
+                       dn=node_id, sid=d.get('sid', ''), is_hvt=True)
 
     # Add MemberOf edges from user/computer memberOf lists
     for obj in users + computers:
@@ -166,25 +225,35 @@ def build_graph(normalized_data: Dict) -> nx.DiGraph:
                     label="MemberOf"
                 )
 
-    # Add AdminTo edges (computers where user is admin — inferred from Domain Admins membership)
-    da_members = set()
+    # Add AdminTo edges (inferred, used only when SharpHound did not collect real local administrators).
+    # Windows' defaults: Domain Admins are local administrators of every domain-joined computer; the
+    # built-in Administrators group administers the domain controllers. The edge starts at the GROUP, so
+    # an attack path keeps the step that matters: user -MemberOf-> Domain Admins -AdminTo-> host.
+    domain_admins, builtin_admins = [], []
     for group in groups:
         sam_lower = group.get('sam_account_name', '').lower()
-        if 'domain admins' in sam_lower or 'administrators' in sam_lower:
-            for member_dn in group.get('members', []):
-                da_members.add(member_dn.upper())
+        gid = _get_node_id(group)
+        if gid not in G:
+            continue
+        if sam_lower == 'domain admins':
+            domain_admins.append(gid)
+        elif sam_lower == 'administrators':
+            builtin_admins.append(gid)
 
     for comp in computers:
         comp_id = _get_node_id(comp)
         if not comp_id or comp_id not in G:
             continue
-        for admin_dn in da_members:
-            if admin_dn in G and G.nodes[admin_dn].get('object_type') in ('User', 'Group'):
-                G.add_edge(admin_dn, comp_id,
-                    edge_type="AdminTo",
-                    weight=EDGE_WEIGHTS["AdminTo"],
-                    label="AdminTo"
-                )
+        if comp.get('attributes', {}).get('local_admins_collected'):
+            continue   # real local administrators were collected (SharpHound); don't guess
+        admins = domain_admins + (builtin_admins if G.nodes[comp_id].get('is_domain_controller') else [])
+        for admin_id in admins:
+            G.add_edge(admin_id, comp_id,
+                edge_type="AdminTo",
+                weight=EDGE_WEIGHTS["AdminTo"],
+                label="AdminTo",
+                inferred=True,   # Windows default for this group, not collected
+            )
 
     # Add ACL permission edges
     for acl in acls:
@@ -203,16 +272,32 @@ def build_graph(normalized_data: Dict) -> nx.DiGraph:
 
         if tgt not in G:
             tgt_name = acl.get('target_name', tgt.split(',')[0].replace('CN=', ''))
-            G.add_node(tgt, label=tgt_name, object_type=acl.get('target_type', 'Unknown'),
-                       sam=tgt_name, dn=tgt, is_hvt=False)
+            ttype = acl.get('target_type', 'Unknown')
+            G.add_node(tgt, label=tgt_name, object_type=ttype,
+                       sam=tgt_name, dn=tgt, is_hvt=ttype == 'Domain')
 
         weight = EDGE_WEIGHTS.get(perm, 3)
         G.add_edge(src, tgt,
             edge_type=perm,
             weight=weight,
             label=perm,
-            permission=perm
+            permission=perm,
+            **({"evidence": acl["evidence"]} if acl.get("evidence") else {}),
         )
+
+    _add_gpo_control_edges(G, normalized_data.get('ous', []) or [], users + computers)
+    _add_trust_edges(G, normalized_data.get('trusts', []) or [])
+
+    # Everyone / Authenticated Users / Users are implicit: every account is in them. Link accounts to them
+    # only when the scan found a permission granted to one, so rights given to "everyone" reach everyone.
+    broad = [n for n in G.nodes if str(n).upper() in BROAD_PSEUDO_NODES]
+    if broad:
+        accounts = [n for n, d in G.nodes(data=True)
+                    if d.get('object_type') in ('User', 'Computer') and not d.get('is_disabled')]
+        for b in broad:
+            for a in accounts:
+                if not G.has_edge(a, b):
+                    G.add_edge(a, b, edge_type="MemberOf", weight=EDGE_WEIGHTS["MemberOf"], label="MemberOf", inferred=True)
 
     logger.info(f"Graph built: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
     return G
@@ -261,6 +346,7 @@ def graph_to_dict(G: nx.DiGraph) -> Dict:
             "type": data.get('edge_type', ''),
             "label": data.get('label', ''),
             "weight": data.get('weight', 5),
+            "inferred": bool(data.get('inferred', False)),
         })
 
     return {"nodes": nodes, "edges": edges}

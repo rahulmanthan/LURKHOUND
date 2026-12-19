@@ -154,33 +154,43 @@ def detect_writeowner_permissions(G: nx.DiGraph) -> List[Dict]:
     return findings
 
 
-def detect_nested_group_escalation(G: nx.DiGraph, groups: List[Dict]) -> List[Dict]:
-    """Detect over-privileged nested group memberships."""
-    findings = []
+PRIVILEGED_GROUP_NAMES = {"domain admins", "enterprise admins", "schema admins", "administrators", "account operators",
+                          "server operators", "backup operators", "print operators", "key admins",
+                          "enterprise key admins", "group policy creator owners", "dnsadmins"}
+# Groups Windows itself places inside privileged groups (e.g. Domain Admins inside Administrators)
+DEFAULT_PRIVILEGED_NESTING = PRIVILEGED_GROUP_NAMES | {"domain controllers", "enterprise domain controllers",
+                                                       "read-only domain controllers", "enterprise read-only domain controllers"}
 
-    for group in groups:
-        sam = group.get('sam_account_name', '')
-        if group.get('attributes', {}).get('is_privileged') and group.get('member_of'):
-            parent_groups = group.get('member_of', [])
-            is_da_path = any(
-                'domain admins' in pg.lower() or 'enterprise admins' in pg.lower()
-                for pg in parent_groups
-            )
-            if parent_groups:
-                findings.append(_finding(
-                    finding_id=f"NESTED_{sam}",
-                    title=f"Over-Privileged Nested Group: {sam}",
-                    description=(
-                        f"The privileged group '{sam}' is nested within other groups: "
-                        f"{', '.join(parent_groups[:3])}. Nested group memberships can "
-                        f"grant unintended inherited privileges to all members of the outer groups."
-                    ),
-                    impact="Users in outer groups inherit all privileges of the inner group, "
-                           "potentially gaining escalated access unintentionally.",
-                    severity=SEVERITY_HIGH if is_da_path else SEVERITY_MEDIUM,
-                    affected=[sam] + parent_groups[:3],
-                    finding_type="nested_group_escalation"
-                ))
+
+def detect_nested_group_escalation(G: nx.DiGraph, groups: List[Dict]) -> List[Dict]:
+    """Non-default groups nested INSIDE a privileged group: every member of the nested group holds
+    the privileged group's rights, usually without anyone realising."""
+    findings = []
+    by_dn = {str(g.get('dn', '')).upper(): g for g in groups}
+    for parent in groups:
+        pname = parent.get('sam_account_name', '')
+        if pname.lower() not in PRIVILEGED_GROUP_NAMES:
+            continue
+        for m_dn in parent.get('members', []) or []:
+            child = by_dn.get(str(m_dn).upper())
+            if not child:
+                continue                      # not a group (users are reported elsewhere)
+            cname = child.get('sam_account_name', '')
+            if cname.lower() in DEFAULT_PRIVILEGED_NESTING:
+                continue                      # Windows' own nesting
+            members = child.get('members', []) or []
+            findings.append(_finding(
+                finding_id=f"NESTED_{cname}_{pname}",
+                title=f"Group {cname} is nested inside {pname}",
+                description=(f"'{cname}' is a member of the privileged group '{pname}', so its {len(members)} "
+                             f"member(s) hold {pname}'s rights without appearing in {pname} itself: "
+                             f"{', '.join(str(x).split(',')[0].split('=', 1)[-1] for x in members[:6]) or 'no direct members'}."),
+                impact=(f"Anyone who can join or is added to {cname} - including whoever manages {cname} - "
+                        f"gains {pname} privileges."),
+                severity=SEVERITY_HIGH if pname.lower() in ("domain admins", "enterprise admins", "administrators") else SEVERITY_MEDIUM,
+                affected=[cname, pname],
+                finding_type="nested_group_escalation",
+            ))
     return findings
 
 
@@ -504,13 +514,18 @@ def detect_trust_issues(trusts: List[Dict]) -> List[Dict]:
         direction = t.get('trust_direction', '')
         partner = t.get('trust_partner', name)
 
-        if direction == 'Bidirectional':
+        within_forest = t.get('trust_scope') == 'within_forest'
+        inbound = direction in ('Outbound', 'Bidirectional')   # their accounts can sign in here
+        if direction == 'Bidirectional' and not within_forest:
             issues.append("Bidirectional trust allows authentication in both directions")
-        if t.get('sid_filtering_disabled', False):
+        if t.get('sid_filtering_disabled', False) and inbound:
             issues.append("SID filtering is disabled — enables SID History injection attacks")
+        elif t.get('sid_filtering_disabled', False):
+            issues.append("SID filtering is disabled, but the other domain's accounts cannot sign in here")
 
         if issues:
-            sev = SEVERITY_HIGH if t.get('sid_filtering_disabled') else SEVERITY_MEDIUM
+            risky = bool(t.get('sid_filtering_disabled')) and inbound
+            sev = SEVERITY_HIGH if risky else SEVERITY_MEDIUM
             ft = "trust_no_sid_filtering" if t.get('sid_filtering_disabled') else "trust_bidirectional"
             findings.append(_finding(
                 finding_id=f"TRUST_RISK_{name.replace('.', '_').upper()}",
@@ -531,7 +546,8 @@ def detect_trust_issues(trusts: List[Dict]) -> List[Dict]:
 def run_all_detections(G: nx.DiGraph, users: List[Dict], groups: List[Dict],
                       computers: List[Dict],
                       password_policies: List[Dict] = None,
-                      trusts: List[Dict] = None) -> List[Dict]:
+                      trusts: List[Dict] = None,
+                      domain_info: Dict = None) -> List[Dict]:
     """Run all misconfiguration detection modules."""
     all_findings = []
 
@@ -553,6 +569,22 @@ def run_all_detections(G: nx.DiGraph, users: List[Dict], groups: List[Dict],
     all_findings.extend(detect_empty_groups(groups))
     all_findings.extend(detect_shadow_admins(G, groups))
     all_findings.extend(detect_trust_issues(trusts or []))
+
+    # Baseline hardening checks (lazy import: hardening builds on this module's helpers)
+    from hardening import run_hardening_checks
+    all_findings.extend(run_hardening_checks(users, groups, computers, domain_info or {}))
+
+    # Account hygiene and dangerous built-in groups (passwords in descriptions, RC4, SID history, DnsAdmins, …)
+    from hygiene import run_hygiene_checks
+    all_findings.extend(run_hygiene_checks(users, groups, computers))
+
+    # Findings that need collected permissions / sessions (DCSync rights, rights held by everyone, …)
+    from exposure import run_exposure_checks
+    all_findings.extend(run_exposure_checks(G))
+
+    # A read-only command to confirm each finding independently
+    from evidence import add_finding_verification
+    add_finding_verification(all_findings)
 
     # Deduplicate by ID
     seen_ids = set()

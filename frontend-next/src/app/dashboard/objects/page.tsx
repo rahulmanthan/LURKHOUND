@@ -2,70 +2,80 @@
 import { useState, useMemo } from 'react'
 import { useSession } from '@/context/SessionContext'
 import { ADObject } from '@/lib/api'
-import { Search, Shield, Monitor, Layers, Server, Key, Power } from 'lucide-react'
+import { Search, Monitor, Key, Users, User, X, ChevronRight, Crown, Server } from 'lucide-react'
 import clsx from 'clsx'
+import { AnimatedNumber } from '@/components/ui/motion'
+import { TypeChip, Flag, StatusDot, SectionLabel, rdn, typeStyle } from '@/components/objects/kit'
 
 type Tab = 'users' | 'groups' | 'computers'
 
-function Tag({ children, color = 'text-ink-muted', variant }: { children: React.ReactNode; color?: string; variant?: 'admin' | 'dc' | 'disabled' | 'spn' }) {
-    const styles: Record<string, React.CSSProperties> = {
-        admin: { background: 'linear-gradient(135deg, rgba(239,68,68,0.18), rgba(185,28,28,0.12))', color: '#fca5a5', border: '1px solid rgba(239,68,68,0.35)', boxShadow: 'inset 0 0 6px rgba(239,68,68,0.08)' },
-        dc: { background: 'linear-gradient(135deg, rgba(234,179,8,0.18), rgba(161,98,7,0.12))', color: '#fde047', border: '1px solid rgba(234,179,8,0.35)', boxShadow: 'inset 0 0 6px rgba(234,179,8,0.06)' },
-        disabled: { background: 'rgba(100,116,139,0.12)', color: '#94a3b8', border: '1px solid rgba(100,116,139,0.25)' },
-        spn: { background: 'linear-gradient(135deg, rgba(168,85,247,0.18), rgba(126,34,206,0.12))', color: '#c4b5fd', border: '1px solid rgba(168,85,247,0.35)', boxShadow: 'inset 0 0 6px rgba(168,85,247,0.08)' },
-    }
-    return (
-        <span
-            className="inline-flex items-center px-2 py-0.5 rounded-sm text-[10px] font-semibold"
-            style={variant ? styles[variant] : undefined}
-        >{children}</span>
-    )
-}
-
 function ObjectRow({
-    obj, isSelected, onClick
-}: { obj: ADObject; isSelected: boolean; onClick: () => void }) {
+    obj, index, isSelected, onClick
+}: { obj: ADObject; index: number; isSelected: boolean; onClick: () => void }) {
     const isAdmin = obj.attributes?.is_admin as boolean
     const isDC = obj.attributes?.is_domain_controller as boolean
     const isDisabled = obj.attributes?.is_disabled as boolean
     const hasSPN = obj.attributes?.has_spn as boolean
+    const hasStatus = obj.object_type !== 'Group'
 
     return (
         <tr
-            className={clsx('cursor-pointer transition-colors duration-150', isSelected && 'bg-accent-muted')}
+            className={clsx(
+                'group cursor-pointer border-b border-bg-line transition-colors duration-150 animate-lh-rise',
+                isSelected ? 'bg-accent-muted' : 'hover:bg-bg-raised'
+            )}
+            style={{ animationDelay: `${Math.min(index, 14) * 28}ms` }}
             onClick={onClick}
-            style={{ ...(isSelected ? {} : {}), }}
-            onMouseEnter={(e) => { if (!isSelected) (e.currentTarget.style.background = 'rgba(239,68,68,0.04)') }}
-            onMouseLeave={(e) => { if (!isSelected) (e.currentTarget.style.background = '') }}
+            aria-selected={isSelected}
         >
-            <td>
-                <span className="font-mono text-sm font-medium text-ink">{obj.sam_account_name}</span>
-            </td>
-            <td>
-                <div className="flex gap-1 flex-wrap">
-                    {isAdmin && <Tag variant="admin">ADMIN</Tag>}
-                    {isDC && <Tag variant="dc">DC</Tag>}
-                    {isDisabled && <Tag variant="disabled">DISABLED</Tag>}
-                    {hasSPN && <Tag variant="spn">SPN</Tag>}
+            <td className="py-3 pl-5 pr-4 relative">
+                {isSelected && <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-accent" />}
+                <div className="flex items-center gap-3 min-w-0">
+                    <TypeChip type={obj.object_type} />
+                    <div className="min-w-0">
+                        <p className="font-mono text-[13px] font-medium text-ink truncate">{obj.sam_account_name}</p>
+                        {obj.display_name && obj.display_name !== obj.sam_account_name && (
+                            <p className="text-xs text-ink-faint truncate">{obj.display_name}</p>
+                        )}
+                    </div>
                 </div>
             </td>
-            <td className="text-ink-muted text-xs truncate max-w-[200px]">
-                {obj.description ?? '—'}
+            <td className="py-3 px-4">
+                <div className="flex gap-1.5 flex-wrap">
+                    {isAdmin && <Flag tone="crimson" title="Member of a privileged group"><Crown size={10} />Privileged</Flag>}
+                    {isDC && <Flag tone="amber" title="Domain controller — high-value target"><Server size={10} />Domain Controller</Flag>}
+                    {hasSPN && <Flag tone="violet" title="Has a service principal name — Kerberoastable"><Key size={10} />SPN</Flag>}
+                    {!isAdmin && !isDC && !hasSPN && <span className="text-xs text-ink-faint">—</span>}
+                </div>
+            </td>
+            <td className="py-3 px-4">
+                {hasStatus ? <StatusDot enabled={!isDisabled} /> : <span className="text-xs text-ink-faint">—</span>}
+            </td>
+            <td className="py-3 px-4 text-ink-muted text-xs max-w-[320px]">
+                <span className="block truncate">{obj.description ?? '—'}</span>
+            </td>
+            <td className="py-3 pr-4 w-8">
+                <ChevronRight size={14} className={clsx('transition-all', isSelected ? 'text-accent' : 'text-ink-faint opacity-0 group-hover:opacity-100 group-hover:translate-x-0.5')} />
             </td>
         </tr>
     )
 }
 
-function DetailPanel({ obj }: { obj: ADObject }) {
-    const IconMap: Record<string, React.ElementType> = {
-        User: Shield, Group: Layers, Computer: Monitor,
-    }
-    const Icon = IconMap[obj.object_type] ?? Server
+function KV({ k, v, tone }: { k: string; v: string; tone?: 'yes' | 'no' }) {
+    return (
+        <div className="flex items-center justify-between gap-4 py-2 border-b border-bg-line last:border-0">
+            <dt className="text-xs text-ink-muted flex-shrink-0">{k}</dt>
+            <dd className={clsx('font-mono text-xs text-right truncate',
+                tone === 'yes' ? 'text-accent font-semibold' : tone === 'no' ? 'text-ink-faint' : 'text-ink')}>{v}</dd>
+        </div>
+    )
+}
 
+function DetailPanel({ obj }: { obj: ADObject }) {
     const boolAttr = (k: string) => (obj.attributes?.[k] ? 'Yes' : 'No')
     const strAttr = (k: string) => String(obj.attributes?.[k] ?? '—')
 
-    const rows =
+    const rows: [string, string][] =
         obj.object_type === 'User' ? [
             ['SAM', obj.sam_account_name],
             ['Display Name', obj.display_name ?? '—'],
@@ -87,82 +97,81 @@ function DetailPanel({ obj }: { obj: ADObject }) {
     const memberOf = obj.member_of ?? []
     const members = obj.members ?? []
     const spns = obj.attributes?.spn_list as string[] | undefined
+    const ts = typeStyle(obj.object_type)
+    const isAdmin = obj.attributes?.is_admin as boolean
+    const isDC = obj.attributes?.is_domain_controller as boolean
 
     return (
-        <div className="space-y-4">
+        <div key={obj.dn} className="space-y-6 animate-lh-fade">
             {/* Header */}
-            <div className="flex items-center gap-3 pb-3 border-b border-bg-border">
-                <div className="w-9 h-9 rounded-md bg-bg-raised flex items-center justify-center">
-                    <Icon size={16} className="text-ink-subtle" />
-                </div>
-                <div>
-                    <p className="font-semibold text-ink font-mono">{obj.sam_account_name}</p>
-                    <p className="text-xs text-ink-muted">{obj.object_type}</p>
+            <div className="flex items-start gap-3 pb-5 border-b border-bg-border">
+                <TypeChip type={obj.object_type} size={40} />
+                <div className="min-w-0 flex-1">
+                    <p className="font-mono text-[15px] font-semibold text-ink break-all leading-snug">{obj.sam_account_name}</p>
+                    <p className="text-xs mt-0.5" style={{ color: ts.color }}>{ts.label}</p>
+                    {(isAdmin || isDC) && (
+                        <div className="flex flex-wrap gap-1.5 mt-2">
+                            {isAdmin && <Flag tone="crimson"><Crown size={10} />Privileged</Flag>}
+                            {isDC && <Flag tone="amber"><Server size={10} />Domain Controller</Flag>}
+                        </div>
+                    )}
                 </div>
             </div>
 
-            {/* Attributes */}
-            <div>
-                <p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted mb-2">Attributes</p>
-                <dl className="space-y-1.5">
+            <section>
+                <SectionLabel>Properties</SectionLabel>
+                <dl>
                     {rows.map(([k, v]) => (
-                        <div key={k} className="flex justify-between gap-4 text-sm">
-                            <dt className="text-ink-muted flex-shrink-0">{k}</dt>
-                            <dd className="font-mono text-xs text-ink text-right truncate">{v}</dd>
-                        </div>
+                        <KV key={k} k={k} v={v} tone={v === 'Yes' ? 'yes' : v === 'No' ? 'no' : undefined} />
                     ))}
                 </dl>
-            </div>
+            </section>
 
-            {/* DN */}
-            <div>
-                <p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted mb-1">Distinguished Name</p>
-                <p className="text-xs font-mono text-ink-subtle break-all">{obj.dn}</p>
-            </div>
+            <section>
+                <SectionLabel>Distinguished name</SectionLabel>
+                <p className="text-xs font-mono text-ink-subtle break-all leading-relaxed rounded-md bg-bg-base border border-bg-line p-3">{obj.dn}</p>
+            </section>
 
-            {/* SPNs */}
             {spns && spns.length > 0 && (
-                <div>
-                    <p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted mb-2">Service Principal Names</p>
-                    <div className="space-y-1">
+                <section>
+                    <SectionLabel count={spns.length}>Service principal names</SectionLabel>
+                    <div className="space-y-1.5">
                         {spns.map(s => (
-                            <div key={s} className="flex items-center gap-1.5">
-                                <Key size={11} className="text-purple-400 flex-shrink-0" />
-                                <span className="text-xs font-mono text-purple-300">{s}</span>
+                            <div key={s} className="flex items-center gap-2">
+                                <Key size={12} className="flex-shrink-0" style={{ color: '#B9A3FF' }} />
+                                <span className="text-xs font-mono break-all" style={{ color: '#CFC2FF' }}>{s}</span>
                             </div>
                         ))}
                     </div>
-                </div>
+                </section>
             )}
 
-            {/* Member of */}
             {memberOf.length > 0 && (
-                <div>
-                    <p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted mb-2">Member Of</p>
-                    <div className="flex flex-wrap gap-1">
+                <section>
+                    <SectionLabel count={memberOf.length}>Member of</SectionLabel>
+                    <div className="flex flex-wrap gap-1.5">
                         {memberOf.map(g => (
-                            <span key={g} className="tag text-[10px]">
-                                {g.split(',')[0]?.replace('CN=', '') ?? g}
+                            <span key={g} title={g} className="inline-flex items-center gap-1.5 text-[11px] font-mono text-ink-subtle px-2 py-1 rounded-md border border-bg-border bg-bg-raised">
+                                <Users size={11} style={{ color: '#F5B941' }} />
+                                {rdn(g)}
                             </span>
                         ))}
                     </div>
-                </div>
+                </section>
             )}
 
-            {/* Members */}
             {members.length > 0 && (
-                <div>
-                    <p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted mb-2">
-                        Members ({members.length})
-                    </p>
-                    <div className="space-y-1 max-h-48 overflow-y-auto">
+                <section>
+                    <SectionLabel count={members.length}>Members</SectionLabel>
+                    <div className="space-y-0.5 max-h-56 overflow-y-auto pr-1">
                         {members.map(m => (
-                            <p key={m} className="text-xs font-mono text-ink-subtle truncate">
-                                {m.split(',')[0]?.replace('CN=', '') ?? m}
+                            <p key={m} title={m} className="flex items-center gap-2 text-xs font-mono text-ink-subtle truncate py-1">
+                                <User size={11} className="text-ink-faint flex-shrink-0" />
+                                {rdn(m)}
                             </p>
                         ))}
                     </div>
-                </div>
+                </section>
             )}
         </div>
     )
@@ -189,73 +198,121 @@ export default function ObjectsPage() {
         )
     }, [objects, tab, search])
 
-    const TABS: { id: Tab; label: string; count: number }[] = [
-        { id: 'users', label: 'Users', count: objects.users.length },
-        { id: 'groups', label: 'Groups', count: objects.groups.length },
-        { id: 'computers', label: 'Computers', count: objects.computers.length },
+    const TABS: { id: Tab; label: string; count: number; type: string }[] = [
+        { id: 'users', label: 'Users', count: objects.users.length, type: 'User' },
+        { id: 'groups', label: 'Groups', count: objects.groups.length, type: 'Group' },
+        { id: 'computers', label: 'Computers', count: objects.computers.length, type: 'Computer' },
     ]
+    const total = objects.users.length + objects.groups.length + objects.computers.length
+    const privileged = objects[tab].filter(o => o.attributes?.is_admin || o.attributes?.is_domain_controller).length
 
     return (
-        <div className="flex gap-5 h-[calc(100vh-3rem)]">
+        <div className="flex flex-col lg:flex-row gap-5 lh-fill">
             {/* Left: list */}
-            <div className="flex flex-col flex-1 min-w-0">
-                <div className="mb-4">
-                    <h2 className="text-lg font-semibold text-ink">Object Explorer</h2>
+            <div className="flex flex-col flex-1 min-w-0 min-h-[480px]">
+                {/* Header */}
+                <header className="mb-5 animate-lh-rise">
+                    <p className="lh-label lh-eyebrow">Directory inventory</p>
+                    <div className="flex items-end justify-between gap-4 flex-wrap">
+                        <div>
+                            <h1 className="lh-page-title">Object explorer</h1>
+                            <p className="lh-page-desc">
+                                Every user, group and computer collected from the domain. Select a row to inspect it.
+                            </p>
+                        </div>
+                        <div className="flex items-baseline gap-2">
+                            <AnimatedNumber value={total} className="text-3xl text-ink" />
+                            <span className="text-xs text-ink-muted">objects total</span>
+                        </div>
+                    </div>
+                </header>
+
+                {/* Tabs + search */}
+                <div className="flex flex-col md:flex-row md:items-center gap-3 mb-4 animate-lh-rise" style={{ animationDelay: '60ms' }}>
+                    <div role="tablist" aria-label="Object type" className="inline-flex p-1 gap-1 rounded-lg bg-bg-card border border-bg-border">
+                        {TABS.map(t => {
+                            const active = tab === t.id
+                            const color = typeStyle(t.type).color
+                            return (
+                                <button
+                                    key={t.id}
+                                    role="tab"
+                                    aria-selected={active}
+                                    onClick={() => { setTab(t.id); setSelected(null) }}
+                                    className={clsx(
+                                        'flex items-center gap-2 px-3.5 py-1.5 rounded-md text-sm font-medium transition-all duration-200 border',
+                                        active
+                                            ? 'bg-bg-raised text-ink border-bg-border shadow-panel'
+                                            : 'text-ink-muted border-transparent hover:text-ink'
+                                    )}
+                                >
+                                    <span className="w-1.5 h-1.5 rounded-full" style={{ background: color, opacity: active ? 1 : 0.5 }} />
+                                    {t.label}
+                                    <AnimatedNumber value={t.count} className={clsx('text-xs font-mono font-medium', active ? 'text-accent' : 'text-ink-faint')} />
+                                </button>
+                            )
+                        })}
+                    </div>
+
+                    <div className="relative flex-1 min-w-0">
+                        <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-faint pointer-events-none" />
+                        <input
+                            className="w-full h-10 pl-10 pr-9 rounded-md bg-bg-card border border-bg-border text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-accent-border focus:ring-2 focus:ring-accent/20"
+                            placeholder="Search by account name, display name or description"
+                            aria-label="Search objects"
+                            value={search}
+                            onChange={e => setSearch(e.target.value)}
+                        />
+                        {search && (
+                            <button onClick={() => setSearch('')} aria-label="Clear search"
+                                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-ink-faint hover:text-ink hover:bg-bg-raised">
+                                <X size={13} />
+                            </button>
+                        )}
+                    </div>
                 </div>
 
-                {/* Tabs */}
-                <div className="flex gap-1 mb-3">
-                    {TABS.map(t => (
-                        <button
-                            key={t.id}
-                            onClick={() => { setTab(t.id); setSelected(null) }}
-                            className={clsx(
-                                'px-3 py-1.5 rounded-md text-sm font-medium transition-colors',
-                                tab === t.id
-                                    ? 'bg-accent-muted text-accent border border-accent-border'
-                                    : 'text-ink-muted hover:text-ink hover:bg-bg-raised'
-                            )}
-                        >
-                            {t.label}
-                            <span className="ml-1.5 text-xs opacity-60">({t.count})</span>
-                        </button>
-                    ))}
-                </div>
-
-                {/* Search */}
-                <div className="relative mb-3">
-                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-muted" />
-                    <input
-                        className="input pl-9"
-                        placeholder="Filter by name or description..."
-                        value={search}
-                        onChange={e => setSearch(e.target.value)}
-                    />
+                {/* Result meta */}
+                <div className="flex items-center gap-4 mb-2 px-1 text-xs text-ink-muted">
+                    <span>Showing <span className="font-mono text-ink">{filtered.length}</span> of <span className="font-mono text-ink">{objects[tab].length}</span></span>
+                    {privileged > 0 && (
+                        <span className="inline-flex items-center gap-1.5">
+                            <span className="w-1.5 h-1.5 rounded-full bg-accent" />
+                            <span className="font-mono text-accent">{privileged}</span> privileged or high-value
+                        </span>
+                    )}
                 </div>
 
                 {/* Table */}
-                <div className="card flex-1 overflow-auto p-0">
-                    <table className="tbl">
-                        <thead className="sticky top-0 bg-bg-card">
-                            <tr>
-                                <th>Name</th>
-                                <th>Tags</th>
-                                <th>Description</th>
+                <div className="lh-panel flex-1 overflow-auto p-0 min-h-[320px] animate-lh-rise" style={{ animationDelay: '120ms' }}>
+                    <table className="w-full min-w-[760px] text-left border-collapse">
+                        <thead className="sticky top-0 z-10 bg-bg-card/95 backdrop-blur">
+                            <tr className="border-b border-bg-border">
+                                <th className="lh-label font-medium py-3 pl-5 pr-4">Name</th>
+                                <th className="lh-label font-medium py-3 px-4">Risk flags</th>
+                                <th className="lh-label font-medium py-3 px-4">Status</th>
+                                <th className="lh-label font-medium py-3 px-4">Description</th>
+                                <th className="w-8" />
                             </tr>
                         </thead>
-                        <tbody>
-                            {filtered.map(obj => (
+                        <tbody key={tab}>
+                            {filtered.map((obj, i) => (
                                 <ObjectRow
                                     key={obj.dn}
                                     obj={obj}
+                                    index={i}
                                     isSelected={selected?.dn === obj.dn}
                                     onClick={() => setSelected(obj)}
                                 />
                             ))}
                             {filtered.length === 0 && (
                                 <tr>
-                                    <td colSpan={3} className="text-center text-ink-muted py-8">
-                                        No objects match filter
+                                    <td colSpan={5} className="py-16">
+                                        <div className="flex flex-col items-center gap-2 text-center">
+                                            <Search size={22} className="text-ink-faint" />
+                                            <p className="text-sm text-ink-subtle">No objects match this filter</p>
+                                            <p className="text-xs text-ink-faint">Try a shorter search or switch object type.</p>
+                                        </div>
                                     </td>
                                 </tr>
                             )}
@@ -264,15 +321,19 @@ export default function ObjectsPage() {
                 </div>
             </div>
 
-            {/* Right: detail drawer */}
-            <aside className="w-72 flex-shrink-0">
-                <div className="card h-full overflow-y-auto" style={{ borderLeft: '2px solid rgba(239,68,68,0.3)', boxShadow: 'inset 2px 0 12px rgba(239,68,68,0.04)' }}>
+            {/* Right: detail panel */}
+            <aside className="w-full lg:w-[340px] flex-shrink-0">
+                <div className="lh-panel h-full overflow-y-auto p-6 relative animate-lh-rise" style={{ animationDelay: '180ms' }}>
+                    <span className="absolute left-0 top-6 bottom-6 w-px bg-gradient-to-b from-transparent via-accent/50 to-transparent" />
                     {selected ? (
                         <DetailPanel obj={selected} />
                     ) : (
-                        <div className="flex flex-col items-center justify-center h-full text-ink-muted text-sm gap-2">
-                            <Monitor size={24} className="opacity-30" />
-                            <p>Select an object</p>
+                        <div className="flex flex-col items-center justify-center h-full min-h-[240px] text-center gap-3">
+                            <div className="w-12 h-12 rounded-xl border border-bg-border bg-bg-raised flex items-center justify-center">
+                                <Monitor size={20} className="text-ink-faint" />
+                            </div>
+                            <p className="text-sm font-medium text-ink-subtle">No object selected</p>
+                            <p className="text-xs text-ink-faint max-w-[220px]">Pick a row from the table to see its properties, memberships and service names.</p>
                         </div>
                     )}
                 </div>

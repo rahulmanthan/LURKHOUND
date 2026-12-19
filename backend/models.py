@@ -85,3 +85,8 @@ class EnumerationResult(BaseModel):
     summary: DomainSummary
     attack_paths: List[AttackPath]
     findings: List[Finding]
+
+
+class SimulationRequest(BaseModel):
+    fixes: List[str] = Field(..., min_length=1, max_length=50,
+                             description="Fix item IDs (from /api/chokepoints) to apply in the what-if run")

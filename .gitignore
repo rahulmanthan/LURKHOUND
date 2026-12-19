@@ -33,6 +33,9 @@ out/
 # Data & Databases
 # ========================
 data/*.db
+data/*.db-*
+# operator access token (a secret)
+data/api_token
 *.sqlite3
 
 # ========================
@@ -58,3 +61,15 @@ Desktop.ini
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# ========================
+# Build / tooling artifacts
+# ========================
+# Next.js writes this agent-instructions file on every `next dev`
+AGENTS.md
+# scratch archives & backups (not part of the project)
+*.tgz
+*.tar.gz
+_backup*/
+backend-snap.*
+frontend-next-src.*

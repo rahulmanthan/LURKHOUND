@@ -4,10 +4,17 @@ Enumerates Users, Groups, Computers, Group Memberships, and ACL permissions
 using the authenticated LDAP connection.
 """
 import logging
-from typing import List, Dict, Any
-from ldap3 import Connection, SUBTREE
+from typing import Any, Callable, Dict, List, Optional
+from datetime import datetime, timezone, timedelta
+from ldap3 import Connection, SUBTREE, BASE
 from ldap3.core.exceptions import LDAPException
 
+import acl_collect
+from acl_collect import search_entries, raw_value
+from acl_rights import readers_from_descriptor
+from sd_parser import parse_security_descriptor
+
+from trust_rules import classify_attributes
 logger = logging.getLogger(__name__)
 
 # LDAP filters
@@ -23,7 +30,10 @@ USER_ATTRIBUTES = [
     "sAMAccountName", "displayName", "distinguishedName", "objectSid",
     "memberOf", "description", "userAccountControl", "mail",
     "pwdLastSet", "lastLogon", "adminCount", "objectClass",
-    "servicePrincipalName", "userPrincipalName", "objectGUID"
+    "servicePrincipalName", "userPrincipalName", "objectGUID",
+    "primaryGroupID", "msDS-AllowedToDelegateTo",
+    # account hygiene / AD CS mapping
+    "lastLogonTimestamp", "whenCreated", "msDS-SupportedEncryptionTypes", "sIDHistory", "altSecurityIdentities",
 ]
 
 GROUP_ATTRIBUTES = [
@@ -38,34 +48,9 @@ COMPUTER_ATTRIBUTES = [
     "operatingSystemServicePack", "dNSHostName", "userAccountControl",
     "objectClass", "objectGUID", "lastLogon", "lastLogonTimestamp",
     "servicePrincipalName", "objectCategory",
-    "msDS-AllowedToDelegateTo", "msDS-AllowedToActOnBehalfOfOtherIdentity",
+    "msDS-AllowedToDelegateTo", "msDS-AllowedToActOnBehalfOfOtherIdentity", "primaryGroupID",
+    "msDS-SupportedEncryptionTypes",
 ]
-
-ACL_ATTRIBUTES = [
-    "nTSecurityDescriptor", "distinguishedName", "sAMAccountName", "objectSid"
-]
-
-# Dangerous ACE types to look for
-DANGEROUS_RIGHTS = {
-    0xF01FF: "GenericAll",
-    0x00020044: "WriteDACL",
-    0x00080000: "WriteOwner",
-    0x40000000: "GenericWrite",
-    0x00000010: "WriteProperty",
-    0x000F003F: "GenericAll",
-}
-
-# Extended rights GUIDs
-EXT_RIGHT_GUIDS = {
-    "00299570-246d-11d0-a768-00aa006e0529": "User-Force-Change-Password",
-    "45ec5156-db7e-47bb-b53f-dbeb2d03c40f": "Reanimate-Tombstones",
-    "1131f6aa-9c07-11d1-f79f-00c04fc2dcd2": "DS-Replication-Get-Changes",
-    "1131f6ab-9c07-11d1-f79f-00c04fc2dcd2": "DS-Replication-Synchronize",
-    "1131f6ac-9c07-11d1-f79f-00c04fc2dcd2": "DS-Replication-Manage-Topology",
-    "89e95b76-444d-4c62-991a-0facbeda640c": "DS-Replication-Get-Changes-In-Filtered-Set",
-    "1131f6ad-9c07-11d1-f79f-00c04fc2dcd2": "DS-Replication-Get-Changes-All",
-}
-
 
 def _safe_str(val) -> str:
     """Safely convert LDAP value to string."""
@@ -97,17 +82,58 @@ def _sid_to_str(sid_bytes) -> str:
         return ""
 
 
+def _time_to_iso(value) -> str:
+    """Convert an LDAP time value (datetime or FILETIME integer) to ISO-8601; '' if unset."""
+    try:
+        if value is None or value == "":
+            return ""
+        if hasattr(value, "isoformat"):
+            return "" if getattr(value, "year", 9999) < 1700 else value.isoformat()
+        n = int(value)
+        if n <= 0:
+            return ""
+        return (datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=n // 10)).isoformat()
+    except Exception:
+        return ""
+
+
+def _attr_str(entry, attr: str) -> str:
+    try:
+        v = entry[attr].value
+        return "" if v is None else str(v)
+    except Exception:
+        return ""
+
+
+def _attr_list(entry, attr: str) -> List[str]:
+    try:
+        return [_safe_str(v) for v in (entry[attr].values or [])]
+    except Exception:
+        return []
+
+
+def _rbcd(entry) -> Dict[str, Any]:
+    """Resource-based delegation: who may act on behalf of other users to this computer."""
+    raw = raw_value(entry, "msDS-AllowedToActOnBehalfOfOtherIdentity")
+    if not raw:
+        return {}
+    principals = readers_from_descriptor(parse_security_descriptor(raw))
+    return {"msDS-AllowedToActOnBehalfOfOtherIdentity": True, "rbcd_principals": principals}
+
+
+
 def enumerate_users(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
     """Enumerate all user objects from AD."""
     users = []
     try:
-        conn.search(
+        _entries = search_entries(
+                conn,
             search_base=base_dn,
             search_filter=FILTER_USERS,
             search_scope=SUBTREE,
-            attributes=USER_ATTRIBUTES, paged_size=1000
+            attributes=USER_ATTRIBUTES
         )
-        for entry in conn.entries:
+        for entry in _entries:
             user = {
                 "dn": _safe_str(entry.distinguishedName.value),
                 "sam_account_name": _safe_str(entry.sAMAccountName.value) if hasattr(entry, 'sAMAccountName') else "",
@@ -119,9 +145,17 @@ def enumerate_users(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
                 "attributes": {
                     "userAccountControl": str(entry.userAccountControl.value) if hasattr(entry, 'userAccountControl') else "",
                     "adminCount": str(entry.adminCount.value) if hasattr(entry, 'adminCount') else "0",
+                    "pwd_last_set": _time_to_iso(entry.pwdLastSet.value) if hasattr(entry, 'pwdLastSet') else "",
                     "mail": _safe_str(entry.mail.value) if hasattr(entry, 'mail') else "",
                     "userPrincipalName": _safe_str(entry.userPrincipalName.value) if hasattr(entry, 'userPrincipalName') else "",
                     "servicePrincipalName": [_safe_str(s) for s in (entry.servicePrincipalName.values if hasattr(entry, 'servicePrincipalName') and entry.servicePrincipalName.values else [])],
+                    "primaryGroupID": _attr_str(entry, "primaryGroupID"),
+                    "msDS-AllowedToDelegateTo": _attr_list(entry, "msDS-AllowedToDelegateTo"),
+                    "last_logon": _time_to_iso(entry.lastLogonTimestamp.value) if hasattr(entry, 'lastLogonTimestamp') else "",
+                    "when_created": _time_to_iso(entry.whenCreated.value) if hasattr(entry, 'whenCreated') else "",
+                    "msDS-SupportedEncryptionTypes": _attr_str(entry, "msDS-SupportedEncryptionTypes"),
+                    "sid_history": [_sid_to_str(v) for v in (entry.sIDHistory.raw_values if hasattr(entry, 'sIDHistory') and entry.sIDHistory.raw_values else [])],
+                    "altSecurityIdentities": _attr_list(entry, "altSecurityIdentities"),
                 }
             }
             users.append(user)
@@ -135,13 +169,14 @@ def enumerate_groups(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
     """Enumerate all group objects from AD."""
     groups = []
     try:
-        conn.search(
+        _entries = search_entries(
+                conn,
             search_base=base_dn,
             search_filter=FILTER_GROUPS,
             search_scope=SUBTREE,
-            attributes=GROUP_ATTRIBUTES, paged_size=1000
+            attributes=GROUP_ATTRIBUTES
         )
-        for entry in conn.entries:
+        for entry in _entries:
             group = {
                 "dn": _safe_str(entry.distinguishedName.value),
                 "sam_account_name": _safe_str(entry.sAMAccountName.value) if hasattr(entry, 'sAMAccountName') else "",
@@ -167,16 +202,17 @@ def enumerate_computers(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
     """Enumerate all computer objects from AD."""
     computers = []
     try:
-        conn.search(
+        _entries = search_entries(
+                conn,
             search_base=base_dn,
             search_filter=FILTER_COMPUTERS,
             search_scope=SUBTREE,
-            attributes=COMPUTER_ATTRIBUTES, paged_size=1000
+            attributes=COMPUTER_ATTRIBUTES
         )
-        raw_count = len(conn.entries)
+        raw_count = len(_entries)
         logger.info(f"Computer LDAP query returned {raw_count} raw entries")
 
-        for entry in conn.entries:
+        for entry in _entries:
             sam = _safe_str(entry.sAMAccountName.value) if hasattr(entry, 'sAMAccountName') else ""
             # Computer accounts end in $ — keep the $ in raw but normalizer strips it
             uac = 0
@@ -201,6 +237,10 @@ def enumerate_computers(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
                     "userAccountControl":     str(uac),
                     "is_domain_controller":   is_dc,
                     "is_trusted_for_delegation": bool(uac & 0x80000),
+                    "primaryGroupID": _attr_str(entry, "primaryGroupID"),
+                    "msDS-AllowedToDelegateTo": _attr_list(entry, "msDS-AllowedToDelegateTo"),
+                    **_rbcd(entry),
+                    "msDS-SupportedEncryptionTypes": _attr_str(entry, "msDS-SupportedEncryptionTypes"),
                 }
             }
             computers.append(computer)
@@ -215,13 +255,14 @@ def enumerate_gpos(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
     """Enumerate Group Policy Objects."""
     gpos = []
     try:
-        conn.search(
+        _entries = search_entries(
+                conn,
             search_base=base_dn,
             search_filter="(objectClass=groupPolicyContainer)",
             search_scope=SUBTREE,
-            attributes=["displayName", "distinguishedName", "gPCFileSysPath", "flags", "versionNumber", "whenCreated", "whenChanged"], paged_size=1000
+            attributes=["displayName", "distinguishedName", "gPCFileSysPath", "flags", "versionNumber", "whenCreated", "whenChanged"]
         )
-        for entry in conn.entries:
+        for entry in _entries:
             gpos.append({
                 "dn": _safe_str(entry.distinguishedName.value),
                 "display_name": _safe_str(entry.displayName.value) if hasattr(entry, 'displayName') else "",
@@ -235,24 +276,39 @@ def enumerate_gpos(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
     return gpos
 
 
+def _gplinks(value: str) -> List[Dict[str, Any]]:
+    """[LDAP://cn={GUID},cn=policies,...;flags]... -> links; flags 1 = link disabled, 2 = enforced."""
+    import re
+    out = []
+    for m in re.finditer(r'\[LDAP://([^;\]]+);(\d+)\]', value or "", re.IGNORECASE):
+        if int(m.group(2)) & 1:
+            continue   # disabled link
+        out.append({"dn": m.group(1), "enforced": bool(int(m.group(2)) & 2)})
+    return out
+
+
 def enumerate_ous(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
-    """Enumerate Organizational Units and their linked GPOs."""
+    """Enumerate Organizational Units and their linked GPOs (plus GPOs linked at the domain root)."""
     ous = []
     try:
-        conn.search(
+        conn.search(search_base=base_dn, search_filter="(objectClass=*)", search_scope=BASE, attributes=["gPLink"])
+        if conn.entries and hasattr(conn.entries[0], 'gPLink') and conn.entries[0].gPLink.value:
+            ous.append({"dn": base_dn, "name": "(domain root)", "description": "", "object_type": "OU",
+                        "is_domain_root": True, "linked_gpos": _gplinks(_safe_str(conn.entries[0].gPLink.value))})
+    except LDAPException as e:
+        logger.info(f"Domain root gPLink not readable: {e}")
+    try:
+        _entries = search_entries(
+                conn,
             search_base=base_dn,
             search_filter="(objectClass=organizationalUnit)",
             search_scope=SUBTREE,
-            attributes=["name", "distinguishedName", "gPLink", "description"], paged_size=1000
+            attributes=["name", "distinguishedName", "gPLink", "description"]
         )
-        for entry in conn.entries:
+        for entry in _entries:
             gp_link = _safe_str(entry.gPLink.value) if hasattr(entry, 'gPLink') and entry.gPLink.value else ""
             # Parse gPLink format: [LDAP://cn={GUID},cn=policies,...;0][...]
-            linked_gpos = []
-            if gp_link:
-                import re
-                for m in re.finditer(r'\[LDAP://([^;]+);(\d+)\]', gp_link, re.IGNORECASE):
-                    linked_gpos.append({"dn": m.group(1), "enforced": m.group(2) == "2"})
+            linked_gpos = _gplinks(gp_link)
             ous.append({
                 "dn": _safe_str(entry.distinguishedName.value),
                 "name": _safe_str(entry.name.value) if hasattr(entry, 'name') else "",
@@ -272,13 +328,14 @@ def enumerate_trusts(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
     TRUST_DIR = {0: "Disabled", 1: "Inbound", 2: "Outbound", 3: "Bidirectional"}
     TRUST_TYPE = {1: "Downlevel", 2: "Uplevel", 3: "MIT", 4: "DCE"}
     try:
-        conn.search(
+        _entries = search_entries(
+                conn,
             search_base=base_dn,
             search_filter="(objectClass=trustedDomain)",
             search_scope=SUBTREE,
-            attributes=["name", "distinguishedName", "trustDirection", "trustType", "trustAttributes", "securityIdentifier", "flatName", "trustPartner"], paged_size=1000
+            attributes=["name", "distinguishedName", "trustDirection", "trustType", "trustAttributes", "securityIdentifier", "flatName", "trustPartner"]
         )
-        for entry in conn.entries:
+        for entry in _entries:
             td = int(entry.trustDirection.value) if hasattr(entry, 'trustDirection') and entry.trustDirection.value else 0
             tt = int(entry.trustType.value) if hasattr(entry, 'trustType') and entry.trustType.value else 0
             ta = int(entry.trustAttributes.value) if hasattr(entry, 'trustAttributes') and entry.trustAttributes.value else 0
@@ -290,7 +347,10 @@ def enumerate_trusts(conn: Connection, base_dn: str) -> List[Dict[str, Any]]:
                 "trust_direction_raw": td,
                 "trust_type": TRUST_TYPE.get(tt, f"Unknown({tt})"),
                 "trust_attributes": ta,
-                "sid_filtering_disabled": not bool(ta & 0x4),  # TRUST_ATTRIBUTE_QUARANTINED_DOMAIN
+                **classify_attributes(ta),
+                # a misconfiguration only outside the forest; inside it there is no filtering by design
+                "sid_filtering_disabled": classify_attributes(ta)["trust_scope"] != "within_forest"
+                                          and classify_attributes(ta)["sid_history_allowed"],
                 "trust_partner": _safe_str(entry.trustPartner.value) if hasattr(entry, 'trustPartner') else "",
                 "flat_name": _safe_str(entry.flatName.value) if hasattr(entry, 'flatName') else "",
             })
@@ -355,138 +415,125 @@ def enumerate_password_policies(conn: Connection, base_dn: str) -> List[Dict[str
     return policies
 
 
-def enumerate_acls(conn: Connection, base_dn: str, objects: List[Dict]) -> List[Dict[str, Any]]:
+def enumerate_acls(conn: Connection, base_dn: str, objects: List[Dict], gpos: List[Dict] = None) -> List[Dict[str, Any]]:
+    """Permission edges from security descriptors (see acl_collect). Kept for callers that only need the edges."""
+    users = [o for o in objects if o.get("object_type") == "User"]
+    groups = [o for o in objects if o.get("object_type") == "Group"]
+    computers = [o for o in objects if o.get("object_type") == "Computer"]
+    edges, _domain = acl_collect.collect(conn, base_dn, users, groups, computers, gpos or [])
+    return edges
+
+
+LAPS_ATTRIBUTES = ["ms-Mcs-AdmPwdExpirationTime", "msLAPS-PasswordExpirationTime"]
+
+
+def enumerate_laps(conn: Connection, base_dn: str) -> Dict[str, Any]:
+    """Find computers that have LAPS (legacy or Windows LAPS) managing their local admin password.
+
+    Done as separate filter queries - and never as requested attributes - so a schema that does not
+    define a LAPS attribute cannot break computer enumeration. `checked` is False when no query
+    completed successfully, in which case LAPS coverage is treated as unknown.
     """
-    Enumerate ACL permissions on AD objects.
-    Detects GenericAll, WriteDACL, WriteOwner, GenericWrite permissions.
-    """
-    acls = []
+    with_laps = set()
+    checked = False
+    for attr in LAPS_ATTRIBUTES:
+        try:
+            _entries = search_entries(
+                conn,
+                search_base=base_dn,
+                search_filter=f"(&(objectClass=computer)({attr}=*))",
+                search_scope=SUBTREE,
+                attributes=["distinguishedName"],
+            )
+            if conn.result and conn.result.get("result") == 0:
+                checked = True
+                for entry in _entries:
+                    with_laps.add(_safe_str(entry.distinguishedName.value).lower())
+        except Exception as e:
+            logger.info(f"LAPS probe for {attr} not available: {e}")
+    return {"checked": checked, "with_laps": with_laps}
+
+
+def enumerate_domain_info(conn: Connection, base_dn: str) -> Dict[str, Any]:
+    """Domain-root settings used by baseline hardening checks."""
+    info: Dict[str, Any] = {"machine_account_quota": None, "functional_level": None}
     try:
-        # Search for objects with security descriptors
         conn.search(
-            search_base=base_dn,
-            search_filter="(|(objectClass=user)(objectClass=group)(objectClass=computer))",
-            search_scope=SUBTREE,
-            attributes=["distinguishedName", "sAMAccountName", "objectSid", "nTSecurityDescriptor"], paged_size=1000, controls=[("1.2.840.113556.1.4.801", True, b"\x30\x03\x02\x01\x04")]  # DACL control
+            search_base=base_dn, search_filter="(objectClass=domain)", search_scope=BASE,
+            attributes=["ms-DS-MachineAccountQuota", "msDS-Behavior-Version"],
         )
-
-        for entry in conn.entries:
-            target_dn = _safe_str(entry.distinguishedName.value)
-            target_name = _safe_str(entry.sAMAccountName.value) if hasattr(entry, 'sAMAccountName') else target_dn
-
-            if hasattr(entry, 'nTSecurityDescriptor') and entry.nTSecurityDescriptor.value:
+        if conn.entries:
+            e = conn.entries[0]
+            for key, attr in (("machine_account_quota", "ms-DS-MachineAccountQuota"),
+                              ("functional_level", "msDS-Behavior-Version")):
                 try:
-                    sd = entry.nTSecurityDescriptor.value
-                    if hasattr(sd, 'dacl') and sd.dacl:
-                        for ace in sd.dacl.aces:
-                            _parse_ace(ace, target_dn, target_name, acls)
-                except Exception as e:
-                    logger.debug(f"Could not parse ACL for {target_dn}: {e}")
-
-    except LDAPException as e:
-        logger.warning(f"ACL enumeration error (may need elevated rights): {e}")
-        # Fall back to inferring ACLs from membership
-        acls.extend(_infer_acls_from_membership(objects))
-
-    if not acls:
-        # Infer ACLs from membership data if direct ACL read fails
-        acls.extend(_infer_acls_from_membership(objects))
-
-    logger.info(f"Found {len(acls)} ACL entries")
-    return acls
+                    val = e[attr].value
+                    info[key] = int(val) if val not in (None, "") else None
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning(f"Domain info enumeration error: {e}")
+    return info
 
 
-def _parse_ace(ace, target_dn: str, target_name: str, acls: list):
-    """Parse an ACE and add dangerous permissions to the acls list."""
-    try:
-        ace_type = getattr(ace, 'ace_type', None)
-        if ace_type and 'DENIED' in str(ace_type).upper():
-            return
-
-        access_mask = getattr(ace, 'access_mask', None)
-        if not access_mask:
-            return
-
-        mask_val = int(str(access_mask))
-        trustee = getattr(ace, 'trustee', None)
-
-        # Detect dangerous permissions
-        if mask_val & 0xF01FF == 0xF01FF or mask_val == 0xF01FF:  # GenericAll
-            perm = "GenericAll"
-        elif mask_val & 0x40000 == 0x40000:  # WriteDACL
-            perm = "WriteDACL"
-        elif mask_val & 0x80000 == 0x80000:  # WriteOwner
-            perm = "WriteOwner"
-        elif mask_val & 0x20 == 0x20:  # GenericWrite (WriteProperty on all properties)
-            perm = "GenericWrite"
-        else:
-            return
-
-        if trustee:
-            trustee_str = str(trustee)
-            acls.append({
-                "source": trustee_str,
-                "target": target_dn,
-                "target_name": target_name,
-                "permission": perm,
-                "source_type": "Unknown",
-                "target_type": "Unknown"
-            })
-    except Exception:
-        pass
-
-
-def _infer_acls_from_membership(objects: List[Dict]) -> List[Dict]:
-    """Infer ACL relationships from group memberships when direct ACL read is unavailable."""
-    acls = []
-    # Build a DN -> object map
-    dn_map = {}
-    for obj in objects:
-        if 'dn' in obj:
-            dn_map[obj['dn'].upper()] = obj
-
-    for obj in objects:
-        # If user/computer is member of a group, infer membership relationship
-        for member_of_dn in obj.get('member_of', []):
-            target = dn_map.get(member_of_dn.upper())
-            if target:
-                acls.append({
-                    "source": obj['dn'],
-                    "target": member_of_dn,
-                    "target_name": target.get('sam_account_name', member_of_dn),
-                    "permission": "MemberOf",
-                    "source_type": obj.get('object_type', 'Unknown'),
-                    "target_type": target.get('object_type', 'Group')
-                })
-    return acls
-
-
-def run_full_enumeration(conn: Connection, base_dn: str) -> Dict[str, Any]:
-    """Run complete AD enumeration and return all objects."""
+def run_full_enumeration(conn: Connection, base_dn: str,
+                         progress: Optional[Callable[[str, int, str], None]] = None) -> Dict[str, Any]:
+    """Run the complete AD enumeration. `progress(stage, percent, message)` is called between stages."""
     logger.info(f"Starting full enumeration of {base_dn}")
 
+    def report(stage: str, pct: int, msg: str) -> None:
+        if progress:
+            try:
+                progress(stage, pct, msg)
+            except Exception:
+                pass
+
+    report("users", 15, "Enumerating users...")
     users = enumerate_users(conn, base_dn)
+    report("groups", 28, f"Found {len(users)} users. Enumerating groups...")
     groups = enumerate_groups(conn, base_dn)
+    report("computers", 40, f"Found {len(groups)} groups. Enumerating computers...")
     computers = enumerate_computers(conn, base_dn)
+    report("gpos", 48, f"Found {len(computers)} computers. Enumerating Group Policy...")
 
-    all_objects = users + groups + computers
-    acls = enumerate_acls(conn, base_dn, all_objects)
-
-    # Phase 1: additional enumerations
+    # Phase 1: additional enumerations (GPOs first: their permissions are collected below)
     gpos = enumerate_gpos(conn, base_dn)
+    report("acls", 52, "Reading permissions (security descriptors)...")
+    acls, domain = acl_collect.collect(conn, base_dn, users, groups, computers, gpos)
+    report("acls", 60, f"Found {len(acls)} permission edges")
+    report("extra", 62, "Enumerating OUs, trusts, policies, AD CS...")
     ous = enumerate_ous(conn, base_dn)
     trusts = enumerate_trusts(conn, base_dn)
     password_policies = enumerate_password_policies(conn, base_dn)
+
+    # AD CS (certificate services) — failure-safe: missing AD CS means unknown, not vulnerable
+    try:
+        from adcs_ldap import enumerate_adcs
+        adcs = enumerate_adcs(conn, base_dn)
+    except Exception as exc:
+        logger.info(f"AD CS enumeration unavailable: {exc}")
+        adcs = {"checked": False, "cas": [], "templates": []}
+
+    # Baseline hardening inputs
+    report("hardening", 66, "Checking domain settings and LAPS...")
+    domain_info = enumerate_domain_info(conn, base_dn)
+    laps = enumerate_laps(conn, base_dn)
+    for c in computers:
+        c.setdefault("attributes", {})["laps_checked"] = laps["checked"]
+        c["attributes"]["laps_enabled"] = c.get("dn", "").lower() in laps["with_laps"]
 
     return {
         "users": users,
         "groups": groups,
         "computers": computers,
         "acls": acls,
+        "adcs": adcs,
         "gpos": gpos,
         "ous": ous,
         "trusts": trusts,
         "password_policies": password_policies,
-        "base_dn": base_dn
+        "domain_info": domain_info,
+        "domains": [domain] if domain else [],
+        "base_dn": base_dn,
     }
 

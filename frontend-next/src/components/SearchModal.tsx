@@ -2,7 +2,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useSession } from '@/context/SessionContext'
 import { useRouter } from 'next/navigation'
-import { Search, X, User, Users, Monitor, Shield, AlertTriangle, Route } from 'lucide-react'
+import { Search, X, User, Users, Monitor, Shield, AlertTriangle, Route, CornerDownLeft, ArrowUp, ArrowDown } from 'lucide-react'
 import clsx from 'clsx'
 
 type SearchResult = {
@@ -19,9 +19,11 @@ export default function SearchModal({ open, onClose }: { open: boolean; onClose:
     const router = useRouter()
     const [query, setQuery] = useState('')
     const inputRef = useRef<HTMLInputElement>(null)
+    const listRef = useRef<HTMLDivElement>(null)
+    const [active, setActive] = useState(0)
 
     useEffect(() => {
-        if (open) { setQuery(''); setTimeout(() => inputRef.current?.focus(), 100) }
+        if (open) { setQuery(''); setActive(0); setTimeout(() => inputRef.current?.focus(), 100) }
     }, [open])
 
     // Keyboard handler
@@ -107,61 +109,166 @@ export default function SearchModal({ open, onClose }: { open: boolean; onClose:
         return items
     }, [query, session])
 
+    // Group results by type, keeping a flat order for keyboard navigation
+    const groups = useMemo(() => {
+        const order: SearchResult['type'][] = ['object', 'finding', 'path', 'mitre']
+        const flat: SearchResult[] = []
+        const out = order
+            .map(t => ({ type: t, items: results.filter(r => r.type === t) }))
+            .filter(g => g.items.length > 0)
+        out.forEach(g => flat.push(...g.items))
+        return { list: out, flat }
+    }, [results])
+
+    useEffect(() => { setActive(0) }, [query])
+
+    useEffect(() => {
+        const el = listRef.current?.querySelector<HTMLElement>(`[data-idx="${active}"]`)
+        el?.scrollIntoView({ block: 'nearest' })
+    }, [active])
+
+    const choose = useCallback((r: SearchResult) => {
+        if (r.action) r.action()
+        else if (r.href) router.push(r.href)
+        onClose()
+    }, [router, onClose])
+
+    const onInputKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+        const n = groups.flat.length
+        if (!n) return
+        if (e.key === 'ArrowDown') { e.preventDefault(); setActive(a => (a + 1) % n) }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); setActive(a => (a - 1 + n) % n) }
+        else if (e.key === 'Enter') { e.preventDefault(); const r = groups.flat[active]; if (r) choose(r) }
+    }
+
     if (!open) return null
 
+    let idx = -1
     return (
         <>
-            <div className="fixed inset-0 bg-black/40 z-50" onClick={onClose} />
-            <div className="fixed top-[15%] left-1/2 -translate-x-1/2 w-full max-w-xl z-50 animate-fade-in">
-                <div className="bg-bg-card border border-bg-border rounded-xl shadow-2xl overflow-hidden">
+            <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md animate-lh-fade" onClick={onClose} />
+            <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="Search"
+                className="fixed left-1/2 top-[12%] z-50 w-[calc(100%-2rem)] max-w-[640px] -translate-x-1/2"
+            >
+                <div className="animate-lh-rise overflow-hidden rounded-xl border border-bg-border bg-bg-card shadow-panel ring-1 ring-black/40">
                     {/* Search input */}
-                    <div className="flex items-center gap-3 px-4 py-3 border-b border-bg-border">
-                        <Search size={16} className="text-ink-muted" />
+                    <div className="flex items-center gap-3 border-b border-bg-line px-5">
+                        <Search size={18} className="flex-shrink-0 text-accent" />
                         <input
                             ref={inputRef}
                             value={query}
                             onChange={e => setQuery(e.target.value)}
-                            placeholder="Search objects, findings, paths, MITRE techniques..."
-                            className="flex-1 bg-transparent text-sm text-ink outline-none placeholder:text-ink-muted/50"
+                            onKeyDown={onInputKey}
+                            placeholder="Search users, groups, findings, paths, MITRE IDs..."
+                            aria-label="Search"
+                            className="h-14 flex-1 bg-transparent text-[15px] text-ink outline-none placeholder:text-ink-faint"
                         />
-                        <kbd className="text-[10px] text-ink-muted bg-bg-raised px-1.5 py-0.5 rounded border border-bg-border font-mono">ESC</kbd>
+                        <kbd className="hidden items-center rounded-md border border-bg-border bg-bg-raised px-1.5 py-0.5 font-mono text-[11px] text-ink-muted sm:inline-flex">⌘K</kbd>
+                        <button onClick={onClose} aria-label="Close search" className="rounded-md p-1 text-ink-faint transition-colors hover:bg-bg-raised hover:text-ink">
+                            <X size={16} />
+                        </button>
                     </div>
 
                     {/* Results */}
-                    <div className="max-h-80 overflow-y-auto">
-                        {results.length === 0 && query.trim() && (
-                            <div className="p-8 text-center text-ink-muted text-sm">No results found</div>
+                    <div ref={listRef} className="max-h-[420px] overflow-y-auto py-2">
+                        {!query.trim() && (
+                            <div className="px-5 py-10 text-center">
+                                <p className="text-sm text-ink-subtle">Search across the whole domain</p>
+                                <p className="mt-1 text-xs text-ink-faint">Objects, findings, attack paths and MITRE ATT&CK techniques</p>
+                            </div>
                         )}
-                        {results.map((r, i) => {
-                            const Icon = r.icon
-                            return (
-                                <button
-                                    key={i}
-                                    className="w-full flex items-center gap-3 px-4 py-2.5 hover:bg-bg-raised/60 transition-colors text-left"
-                                    onClick={() => {
-                                        if (r.action) r.action()
-                                        else if (r.href) router.push(r.href)
-                                        onClose()
-                                    }}
-                                >
-                                    <Icon size={14} className="text-ink-muted flex-shrink-0" />
-                                    <div className="flex-1 min-w-0">
-                                        <p className="text-sm text-ink truncate">{r.title}</p>
-                                        <p className="text-xs text-ink-muted truncate">{r.subtitle}</p>
-                                    </div>
-                                    <span className={clsx(
-                                        'text-[9px] font-semibold uppercase px-1.5 py-0.5 rounded',
-                                        r.type === 'object' ? 'bg-red-500/10 text-red-400'
-                                            : r.type === 'finding' ? 'bg-orange-500/10 text-orange-400'
-                                                : r.type === 'path' ? 'bg-amber-500/10 text-amber-400'
-                                                    : 'bg-red-500/10 text-red-300'
-                                    )}>{r.type}</span>
-                                </button>
-                            )
-                        })}
+                        {results.length === 0 && query.trim() && (
+                            <div className="px-5 py-10 text-center">
+                                <p className="text-sm text-ink-subtle">No results for &ldquo;{query}&rdquo;</p>
+                                <p className="mt-1 text-xs text-ink-faint">Try a username, group name or technique ID like T1558</p>
+                            </div>
+                        )}
+                        {groups.list.map(g => (
+                            <div key={g.type} className="pb-1">
+                                <div className="flex items-center justify-between px-5 pb-1.5 pt-2.5">
+                                    <span className="lh-label">{GROUP_LABEL[g.type]}</span>
+                                    <span className="lh-num text-[11px] text-ink-faint">{g.items.length}</span>
+                                </div>
+                                {g.items.map(r => {
+                                    idx += 1
+                                    const i = idx
+                                    const Icon = r.icon
+                                    const isActive = i === active
+                                    return (
+                                        <button
+                                            key={i}
+                                            data-idx={i}
+                                            onMouseMove={() => setActive(i)}
+                                            onClick={() => choose(r)}
+                                            className={clsx(
+                                                'relative mx-2 flex w-[calc(100%-1rem)] items-center gap-3 rounded-md px-3 py-2.5 text-left transition-colors duration-100',
+                                                isActive ? 'bg-bg-raised' : 'hover:bg-bg-raised/60'
+                                            )}
+                                        >
+                                            {isActive && <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-full bg-accent" />}
+                                            <span className={clsx(
+                                                'flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md border',
+                                                isActive ? 'border-accent-border bg-accent-muted text-accent' : 'border-bg-border bg-bg-base text-ink-muted'
+                                            )}>
+                                                <Icon size={15} />
+                                            </span>
+                                            <span className="min-w-0 flex-1">
+                                                <span className="block truncate text-sm font-medium text-ink">{r.title}</span>
+                                                <span className="block truncate text-xs text-ink-faint">{r.subtitle}</span>
+                                            </span>
+                                            {isActive
+                                                ? <CornerDownLeft size={14} className="flex-shrink-0 text-ink-muted" />
+                                                : <span className={clsx('rounded px-1.5 py-0.5 text-[11px] font-medium', TYPE_TONE[r.type])}>{TYPE_NAME[r.type]}</span>}
+                                        </button>
+                                    )
+                                })}
+                            </div>
+                        ))}
+                    </div>
+
+                    {/* Footer hints */}
+                    <div className="flex items-center justify-between border-t border-bg-line bg-bg-base/60 px-5 py-2.5 text-[11px] text-ink-faint">
+                        <div className="flex items-center gap-4">
+                            <span className="inline-flex items-center gap-1.5">
+                                <kbd className="inline-flex h-5 w-5 items-center justify-center rounded border border-bg-border bg-bg-raised"><ArrowUp size={11} /></kbd>
+                                <kbd className="inline-flex h-5 w-5 items-center justify-center rounded border border-bg-border bg-bg-raised"><ArrowDown size={11} /></kbd>
+                                Navigate
+                            </span>
+                            <span className="inline-flex items-center gap-1.5">
+                                <kbd className="inline-flex h-5 w-5 items-center justify-center rounded border border-bg-border bg-bg-raised"><CornerDownLeft size={11} /></kbd>
+                                Open
+                            </span>
+                            <span className="inline-flex items-center gap-1.5">
+                                <kbd className="rounded border border-bg-border bg-bg-raised px-1 font-mono">Esc</kbd>
+                                Close
+                            </span>
+                        </div>
+                        {groups.flat.length > 0 && <span><span className="lh-num text-ink-muted">{groups.flat.length}</span> results</span>}
                     </div>
                 </div>
             </div>
         </>
     )
+}
+
+const GROUP_LABEL: Record<SearchResult['type'], string> = {
+    object: 'Objects',
+    finding: 'Findings',
+    path: 'Attack paths',
+    mitre: 'MITRE ATT&CK',
+}
+const TYPE_NAME: Record<SearchResult['type'], string> = {
+    object: 'Object',
+    finding: 'Finding',
+    path: 'Path',
+    mitre: 'MITRE',
+}
+const TYPE_TONE: Record<SearchResult['type'], string> = {
+    object: 'bg-bg-raised text-ink-muted',
+    finding: 'bg-accent-muted text-accent',
+    path: 'bg-[rgba(245,185,65,0.12)] text-[#F5B941]',
+    mitre: 'bg-bg-raised text-ink-subtle',
 }

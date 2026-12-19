@@ -6,7 +6,7 @@ Built with Next.js 14, Tailwind CSS, and Lucide icons.
 ## Prerequisites
 
 - **Node.js 18+** — [Download from nodejs.org](https://nodejs.org)
-- **Python backend running** on port 8000 (`python backend/main.py`)
+- **Python backend running** on port 9000 (`python backend/main.py`)
 
 ## Setup
 
@@ -46,16 +46,16 @@ frontend-next/
     lib/
       api.ts                      # API client + TypeScript types
 
-next.config.js                    # Proxies /api/* → localhost:8000
+next.config.js                    # Proxies /api/* → localhost:9000
 ```
 
 ## How it Works
 
 The Next.js dev server runs on port 3000. All `/api/*` requests are
-proxied to the Python FastAPI backend on port 8000 via `next.config.js` rewrites.
+proxied to the Python FastAPI backend on port 9000 via `next.config.js` rewrites.
 
 The Python backend is unchanged — only CORS origins were updated to
-allow `localhost:3000` in addition to `localhost:8000`.
+allow `localhost:3000` in addition to `localhost:9000`.
 
 ## Build for Production
 

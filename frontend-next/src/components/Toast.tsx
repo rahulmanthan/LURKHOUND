@@ -1,6 +1,6 @@
 'use client'
 import { createContext, useContext, useState, useCallback, ReactNode } from 'react'
-import { AlertTriangle, CheckCircle, Info, XCircle, X } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Info, XCircle, X } from 'lucide-react'
 
 type ToastType = 'success' | 'error' | 'warning' | 'info'
 type Toast = { id: string; type: ToastType; message: string; duration?: number }
@@ -10,13 +10,14 @@ const ToastContext = createContext<ToastCtx>({ addToast: () => {} })
 export const useToast = () => useContext(ToastContext)
 
 const ICONS: Record<ToastType, React.ElementType> = {
-    success: CheckCircle, error: XCircle, warning: AlertTriangle, info: Info,
+    success: CheckCircle2, error: XCircle, warning: AlertTriangle, info: Info,
 }
-const COLORS: Record<ToastType, { bg: string; border: string; text: string }> = {
-    success: { bg: 'rgba(34,197,94,0.12)', border: 'rgba(34,197,94,0.3)', text: '#22c55e' },
-    error: { bg: 'rgba(239,68,68,0.12)', border: 'rgba(239,68,68,0.3)', text: '#ef4444' },
-    warning: { bg: 'rgba(234,179,8,0.12)', border: 'rgba(234,179,8,0.3)', text: '#eab308' },
-    info: { bg: 'rgba(59,130,246,0.12)', border: 'rgba(59,130,246,0.3)', text: '#3b82f6' },
+// Crimson Ops palette: success green, error crimson, warning amber, info neutral.
+const COLORS: Record<ToastType, { color: string; tint: string; title: string }> = {
+    success: { color: '#54D98C', tint: 'rgba(84,217,140,0.12)', title: 'Success' },
+    error: { color: '#FF4D5E', tint: 'rgba(255,77,94,0.12)', title: 'Error' },
+    warning: { color: '#F5B941', tint: 'rgba(245,185,65,0.12)', title: 'Warning' },
+    info: { color: '#C9C9D2', tint: 'rgba(201,201,210,0.08)', title: 'Notice' },
 }
 
 export function ToastProvider({ children }: { children: ReactNode }) {
@@ -35,26 +36,39 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     return (
         <ToastContext.Provider value={{ addToast }}>
             {children}
+            <style>{`
+                @keyframes lh-toast-in { from { opacity: 0; transform: translateY(14px) scale(.98); } to { opacity: 1; transform: none; } }
+                @keyframes lh-toast-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+                @media (prefers-reduced-motion: reduce) { .lh-toast, .lh-toast-bar { animation: none !important; } }
+            `}</style>
             {/* Toast container */}
-            <div className="fixed bottom-4 right-4 z-[9999] flex flex-col gap-2 pointer-events-none"
-                style={{ maxWidth: 380 }}>
+            <div className="fixed bottom-5 right-5 z-[9999] flex flex-col gap-2.5 pointer-events-none w-[calc(100vw-2.5rem)] sm:w-auto"
+                style={{ maxWidth: 400 }} role="region" aria-label="Notifications" aria-live="polite">
                 {toasts.map(t => {
                     const Icon = ICONS[t.type]
                     const c = COLORS[t.type]
                     return (
                         <div key={t.id}
-                            className="pointer-events-auto flex items-start gap-2.5 px-4 py-3 rounded-lg shadow-2xl backdrop-blur-md animate-slideUp"
-                            style={{
-                                background: c.bg,
-                                border: `1px solid ${c.border}`,
-                                animation: 'slideUp 0.3s ease-out',
-                            }}>
-                            <Icon size={16} style={{ color: c.text, marginTop: 1, flexShrink: 0 }} />
-                            <p className="text-sm text-ink flex-1" style={{ lineHeight: '1.4' }}>{t.message}</p>
-                            <button onClick={() => dismiss(t.id)}
-                                className="text-ink-muted hover:text-ink transition-colors flex-shrink-0 mt-0.5">
+                            role={t.type === 'error' ? 'alert' : 'status'}
+                            className="lh-toast pointer-events-auto relative overflow-hidden flex items-start gap-3 pl-4 pr-3 py-3.5 rounded-xl bg-bg-raised border border-bg-border shadow-panel sm:min-w-[320px]"
+                            style={{ animation: 'lh-toast-in .35s cubic-bezier(.2,.8,.2,1) both' }}>
+                            <span className="absolute left-0 top-0 bottom-0 w-[3px]" style={{ background: c.color }} aria-hidden="true" />
+                            <span className="flex items-center justify-center w-7 h-7 rounded-md flex-shrink-0"
+                                style={{ background: c.tint, color: c.color }} aria-hidden="true">
+                                <Icon size={15} />
+                            </span>
+                            <div className="flex-1 min-w-0 pt-0.5">
+                                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em]" style={{ color: c.color }}>{c.title}</p>
+                                <p className="text-[13px] text-ink mt-0.5 leading-snug break-words">{t.message}</p>
+                            </div>
+                            <button onClick={() => dismiss(t.id)} aria-label="Dismiss notification"
+                                className="flex items-center justify-center w-6 h-6 rounded-md text-ink-faint hover:text-ink hover:bg-bg-border transition-colors flex-shrink-0">
                                 <X size={14} />
                             </button>
+                            {(t.duration ?? 0) > 0 && (
+                                <span className="lh-toast-bar absolute left-0 right-0 bottom-0 h-[2px] origin-left" aria-hidden="true"
+                                    style={{ background: c.color, opacity: 0.7, animation: `lh-toast-drain ${t.duration}ms linear both` }} />
+                            )}
                         </div>
                     )
                 })}

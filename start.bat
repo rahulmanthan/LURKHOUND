@@ -11,7 +11,7 @@ echo.
 
 set ROOT=%~dp0
 
-echo   [1/2] Starting Backend (FastAPI) on port 8000...
+echo   [1/2] Starting Backend (FastAPI) on port 9000...
 start "LurkHound Backend" cmd /k "cd /d "%ROOT%backend" && python main.py"
 
 :: Brief wait for backend to bind port
@@ -24,7 +24,7 @@ timeout /t 5 /nobreak >nul
 
 echo.
 echo   ────────────────────────────────────────────────
-echo   [OK] Backend  :  http://localhost:8000
+echo   [OK] Backend  :  http://localhost:9000
 echo   [OK] Frontend :  http://localhost:3000
 echo   ────────────────────────────────────────────────
 echo.

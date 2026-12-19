@@ -13,7 +13,7 @@ Write-Host "  ╚═════════════════════
 Write-Host ""
 
 # Start Python backend in a new window
-Write-Host "  [1/2] Starting Backend (FastAPI) -> http://localhost:8000" -ForegroundColor Green
+Write-Host "  [1/2] Starting Backend (FastAPI) -> http://localhost:9000" -ForegroundColor Green
 Start-Process powershell -ArgumentList @(
     "-NoExit",
     "-Command",
@@ -34,7 +34,7 @@ Start-Sleep -Seconds 5
 
 Write-Host ""
 Write-Host "  ────────────────────────────────────────────────" -ForegroundColor DarkGray
-Write-Host "  [OK] Backend  :  http://localhost:8000" -ForegroundColor Yellow
+Write-Host "  [OK] Backend  :  http://localhost:9000" -ForegroundColor Yellow
 Write-Host "  [OK] Frontend :  http://localhost:3000" -ForegroundColor Yellow
 Write-Host "  ────────────────────────────────────────────────" -ForegroundColor DarkGray
 Write-Host ""

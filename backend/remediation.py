@@ -451,6 +451,9 @@ REMEDIATION_TEMPLATES = {
     },
 }
 
+from hardening_remediation import HARDENING_REMEDIATION  # noqa: E402
+REMEDIATION_TEMPLATES.update(HARDENING_REMEDIATION)
+
 DEFAULT_REMEDIATION = {
     "explanation": "This permission or configuration represents an unnecessary privilege that increases security risk.",
     "fix_guidance": "Review the permission, assess if it is required, and remove it if not. Follow the principle of least privilege.",

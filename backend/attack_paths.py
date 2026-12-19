@@ -16,6 +16,9 @@ from mitre_mapping import (
     get_techniques_for_finding,
     MITRE_TECHNIQUES,
 )
+from walkthrough import path_rank_metrics
+from walkthrough_kb import EDGE_ABUSE_COST, DEFAULT_EDGE_COST
+from evidence import edge_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -48,14 +51,23 @@ def _path_to_edges(G: nx.DiGraph, path: List[str]) -> List[Dict[str, str]]:
     for i in range(len(path) - 1):
         src, tgt = path[i], path[i + 1]
         edata = G.edges[src, tgt] if G.has_edge(src, tgt) else {}
-        edges.append({
+        etype = edata.get("edge_type", "Unknown")
+        e = {
             "from":      _sam(G, src),
             "from_type": _type(G, src),
             "to":        _sam(G, tgt),
             "to_type":   _type(G, tgt),
-            "type":      edata.get("edge_type", "Unknown"),
+            "type":      etype,
             "label":     edata.get("label", ""),
-        })
+            "from_dn":   src,
+            "to_dn":     tgt,
+        }
+        if edata.get("inferred"):
+            e["inferred"] = True
+        ev = edge_evidence(etype, src, tgt, edata)
+        if ev:
+            e["evidence"] = ev
+        edges.append(e)
     return edges
 
 
@@ -130,28 +142,23 @@ def detect_lateral_movement(G: nx.DiGraph) -> List[Dict]:
         src_sam  = src_data.get("sam", src)
         tgt_sam  = tgt_data.get("sam", tgt)
         is_dc    = tgt_data.get("is_domain_controller", False)
-
         if is_dc:
-            path_type   = "admin_to_dc"
-            description = (
-                f"{src_sam} has local admin rights on Domain Controller {tgt_sam}. "
-                f"This allows credential dumping (DCSync), NTDS.dit extraction, and full domain compromise."
-            )
-        else:
-            path_type   = "admin_to_workstation"
-            description = (
-                f"{src_sam} has local admin rights on {tgt_sam} via SMB/WinRM. "
-                f"Enables lateral movement, credential harvesting, and further pivoting."
-            )
+            continue   # admin rights on a DC are reported once, as a DCSync path (detect_dcsync_risk)
 
-        extra = ["T1003.006"] if is_dc else ["T1550.002"]
+        path_type   = "admin_to_workstation"
+        description = (
+            f"{src_sam} has local admin rights on {tgt_sam} via SMB/WinRM. "
+            f"Enables lateral movement, credential harvesting, and further pivoting."
+        )
+
+        extra = ["T1550.002"]
         edge_info = {
             "from": src_sam, "from_type": src_data.get("object_type", "Unknown"),
             "to":   tgt_sam, "to_type":   tgt_data.get("object_type", "Computer"),
             "type": "AdminTo", "label": "AdminTo",
         }
         techniques = get_techniques_for_path([edge_info], path_type=path_type, extra=extra)
-        severity   = "Critical" if is_dc else "High"
+        severity   = "High"
         paths.append({
             "path":      [src_sam, tgt_sam],
             "path_dns":  [src, tgt],
@@ -189,6 +196,12 @@ def detect_kerberoast_to_admin_paths(G: nx.DiGraph) -> List[Dict]:
     if not targets:
         return []
 
+    def _value(tgt_data, tgt_sam):   # lower = more valuable target
+        name = tgt_sam.lower()
+        if "domain admins" in name or "enterprise admins" in name or tgt_data.get("object_type") == "Domain":
+            return 0
+        return 1 if tgt_data.get("is_domain_controller") else 2
+
     paths = []
     for n, data in G.nodes(data=True):
         if not data.get("has_spn"):
@@ -197,14 +210,18 @@ def detect_kerberoast_to_admin_paths(G: nx.DiGraph) -> List[Dict]:
             continue
         sam = data.get("sam", n)
 
-        # Only BFS to pre-identified targets
+        # One path per roastable account: its most valuable reachable target, shortest route
+        best = None
         for tgt_n, tgt_data, tgt_sam in targets:
             if tgt_n == n:
                 continue
-
-            path = _bfs(G, n, tgt_n)
-            if not path or len(path) < 2:
+            p = _bfs(G, n, tgt_n)
+            if not p or len(p) < 2:
                 continue
+            key = (_value(tgt_data, tgt_sam), len(p), tgt_sam)
+            if best is None or key < best[0]:
+                best = (key, p, tgt_n, tgt_data, tgt_sam)
+        for _key, path, tgt_n, tgt_data, tgt_sam in ([best] if best else []):
 
             edges = _path_to_edges(G, path)
             # Prepend a "virtual" Kerberoast step in the description
@@ -223,7 +240,7 @@ def detect_kerberoast_to_admin_paths(G: nx.DiGraph) -> List[Dict]:
                 "path":      [_sam(G, nd) for nd in path],
                 "path_dns":  path,
                 "edges":     edges,
-                "chain":     f"[Kerberoast] {sam} → " + _format_chain(edges),
+                "chain":     "[Kerberoast] " + _format_chain(edges),
                 "severity":  severity,
                 "description": description,
                 "mitre_techniques": techniques,
@@ -285,75 +302,103 @@ def detect_acl_abuse_paths(G: nx.DiGraph) -> List[Dict]:
     return abuse_paths
 
 
+# Edges an attacker can follow (structure-only edges such as GpLink/Contains are not listed here)
+CHAIN_EDGES = set(EDGE_ABUSE_COST) - {"HasPermission", "StaleCredential"}
+TIER0_GROUP_NAMES = {"domain admins", "enterprise admins", "schema admins", "administrators", "key admins",
+                     "enterprise key admins", "account operators", "server operators", "backup operators",
+                     "print operators", "domain controllers", "group policy creator owners"}
+BROAD_SOURCE_IDS = {"WELLKNOWN:S-1-1-0", "WELLKNOWN:S-1-5-11", "WELLKNOWN:S-1-5-32-545"}
+BROAD_SOURCE_RIDS = ("-513", "-515")      # Domain Users, Domain Computers
+
+
+def _is_tier0(G: nx.DiGraph, n: str) -> bool:
+    d = G.nodes.get(n, {})
+    return bool(d.get("object_type") == "Domain" or d.get("is_domain_controller")
+                or (d.get("object_type") == "Group" and (d.get("is_hvt") or str(d.get("sam", "")).lower() in TIER0_GROUP_NAMES)))
+
+
+def _is_broad_source(G: nx.DiGraph, n: str) -> bool:
+    return str(n).upper() in BROAD_SOURCE_IDS or str(G.nodes.get(n, {}).get("sid", "")).endswith(BROAD_SOURCE_RIDS)
+
+
 def detect_domain_admin_paths(G: nx.DiGraph) -> List[Dict]:
-    """Low-priv user → (multi-hop via groups) → Domain Admin group."""
-    paths = []
-    da_nodes = [
-        n for n, d in G.nodes(data=True)
-        if "domain admins" in d.get("sam", "").lower()
-        or "enterprise admins" in d.get("sam", "").lower()
-    ]
-    if not da_nodes:
+    """Multi-hop attack chains: from every ordinary principal to the nearest Tier 0 object.
+
+    Sources are enabled users, member computers and the broad groups everyone belongs to
+    (Domain Users, Domain Computers, Authenticated Users, Everyone). Targets are the Tier 0
+    groups, domain controllers and the domain itself. Every edge an attacker can follow counts
+    (memberships, ACL rights, admin rights, sessions, delegation, DCSync...), weighted by how hard
+    it is to abuse, so each source gets its cheapest complete route - with every intermediate
+    group and host kept in the chain. Accounts that are already Tier 0 through membership alone
+    are not sources: that is reported as a finding, not as an attack.
+    """
+    targets = [n for n in G.nodes if _is_tier0(G, n)]
+    if not targets:
+        return []
+    H = nx.DiGraph()
+    H.add_nodes_from(G.nodes)
+    H.add_edges_from((u, v, d) for u, v, d in G.edges(data=True) if d.get("edge_type") in CHAIN_EDGES)
+
+    # Principals that are Tier 0 already (membership only) are not attack sources.
+    already = set(targets)
+    frontier = list(targets)
+    while frontier:
+        t = frontier.pop()
+        for m, _t, d in H.in_edges(t, data=True):
+            if d.get("edge_type") == "MemberOf" and m not in already:
+                already.add(m); frontier.append(m)
+
+    # Cheapest route from every node to its nearest target: one Dijkstra on the reversed graph.
+    try:
+        _dist, routes = nx.multi_source_dijkstra(H.reverse(copy=False), targets,
+                                                 weight=lambda u, v, d: edge_abuse_cost(d))
+    except (nx.NetworkXNoPath, nx.NodeNotFound, ValueError):
         return []
 
-    # Start from non-admin users only
-    user_nodes = [
-        n for n, d in G.nodes(data=True)
-        if d.get("object_type") == "User"
-        and not d.get("is_admin", False)
-        and not d.get("is_disabled", False)
-    ]
-
-    seen = set()
-    for user in user_nodes:
-        for da in da_nodes:
-            path = _bfs(G, user, da)
-            if not path or len(path) < 2:
+    paths = []
+    for n, d in G.nodes(data=True):
+        if n in already or n not in routes:
+            continue
+        otype = d.get("object_type")
+        if otype == "User":
+            if d.get("is_disabled") or d.get("is_admin"):
                 continue
-            key = tuple(path)
-            if key in seen:
+        elif otype == "Computer":
+            if d.get("is_domain_controller"):
                 continue
-            seen.add(key)
+        elif not _is_broad_source(G, n):
+            continue
+        path = list(reversed(routes[n]))
+        if len(path) < 2:
+            continue
 
-            edges      = _path_to_edges(G, path)
-            edge_types = [e["type"] for e in edges]
-            user_data  = G.nodes.get(user, {})
-            da_data    = G.nodes.get(da, {})
-            user_sam   = user_data.get("sam", user)
-            da_sam     = da_data.get("sam", da)
-
-            # Rich description based on path composition
-            if all(t == "MemberOf" for t in edge_types):
-                description = (
-                    f"{user_sam} is transitively a member of {da_sam} "
-                    f"through {len(path)-2} intermediate group(s): "
-                    f"{' → '.join(_sam(G, n) for n in path[1:-1])}. "
-                    f"This grants full Domain Admin privileges."
-                )
-                path_type = "nested_group_da_escalation"
-            else:
-                description = (
-                    f"{user_sam} can escalate to {da_sam} via a "
-                    f"{len(edges)}-step path involving: "
-                    f"{', '.join(set(edge_types))}."
-                )
-                path_type = "user_to_domain_admin"
-
-            techniques = get_techniques_for_path(edges, path_type=path_type, extra=["T1078.002"])
-            paths.append({
-                "path":      [_sam(G, n) for n in path],
-                "path_dns":  path,
-                "edges":     edges,
-                "chain":     _format_chain(edges),
-                "severity":  "Critical",
-                "description": description,
-                "mitre_techniques": techniques,
-                "length":    len(path) - 1,
-                "source":    user_sam,
-                "target":    da_sam,
-                "target_type": "Group",
-                "path_type": path_type,
-            })
+        edges      = _path_to_edges(G, path)
+        edge_types = [e["type"] for e in edges]
+        src_sam, tgt_sam = _sam(G, path[0]), _sam(G, path[-1])
+        via = " -> ".join(_sam(G, x) for x in path)
+        if all(t == "MemberOf" for t in edge_types):
+            path_type = "nested_group_da_escalation"
+            description = (f"{src_sam} is effectively a member of {tgt_sam} through nested groups ({via}), "
+                           f"so it holds Tier 0 rights without being listed in the group itself.")
+        else:
+            path_type = "user_to_domain_admin"
+            description = (f"{src_sam} can reach {tgt_sam} in {len(edges)} step{'s' if len(edges) != 1 else ''}: {via} "
+                           f"(using {', '.join(dict.fromkeys(edge_types))}).")
+        techniques = get_techniques_for_path(edges, path_type=path_type, extra=["T1078.002"])
+        paths.append({
+            "path":      [_sam(G, x) for x in path],
+            "path_dns":  path,
+            "edges":     edges,
+            "chain":     _format_chain(edges),
+            "severity":  "Critical",
+            "description": description,
+            "mitre_techniques": techniques,
+            "length":    len(edges),
+            "source":    src_sam,
+            "target":    tgt_sam,
+            "target_type": _type(G, path[-1]),
+            "path_type": path_type,
+        })
     return paths
 
 
@@ -421,8 +466,8 @@ def detect_unconstrained_delegation(G: nx.DiGraph) -> List[Dict]:
         except (ValueError, TypeError):
             uac = 0
         trusted_for_delegation = bool(uac & 0x80000) or data.get("is_trusted_for_delegation", False)
-        if not trusted_for_delegation:
-            continue
+        if not trusted_for_delegation or data.get("is_domain_controller"):
+            continue   # every domain controller is trusted for delegation by design
         sam = data.get("sam", n)
         techniques = get_techniques_for_finding("unconstrained_delegation") or \
                      [MITRE_TECHNIQUES.get("T1558"), MITRE_TECHNIQUES.get("T1207")]
@@ -614,6 +659,63 @@ def detect_gpo_abuse(G: nx.DiGraph, gpos: List[Dict] = None, ous: List[Dict] = N
 
 
 
+def detect_trust_paths(G: nx.DiGraph) -> List[Dict]:
+    """A trusted domain whose SID history reaches this domain: compromise there = Domain Admin here."""
+    paths = []
+    for src, tgt, data in G.edges(data=True):
+        if data.get("edge_type") != "SIDHistoryTrust":
+            continue
+        within = data.get("trust_scope") == "within_forest"
+        edges = _path_to_edges(G, [src, tgt])
+        p_sam, d_sam = _sam(G, src), _sam(G, tgt)
+        paths.append({
+            "path": [p_sam, d_sam], "path_dns": [src, tgt], "edges": edges, "chain": _format_chain(edges),
+            "severity": "High" if within else "Critical",
+            "description": (f"{d_sam} trusts {p_sam} without SID filtering. "
+                            + ("Both are in the same forest, where this is by design: the forest, not the domain, is the "
+                               "security boundary, so a compromise of " + p_sam + " becomes Enterprise Admin."
+                               if within else
+                               "A compromise of " + p_sam + " can forge membership of " + d_sam + "'s admin groups "
+                               "(SID history injection).")),
+            "mitre_techniques": get_techniques_for_path(edges, path_type="trust_sid_history", extra=["T1134.005", "T1482"]),
+            "length": 1, "source": p_sam, "target": d_sam, "target_type": "Domain", "path_type": "trust_sid_history",
+        })
+    return paths
+
+
+def detect_dcsync_rights(G: nx.DiGraph) -> List[Dict]:
+    """Non-default principals holding directory replication rights on the domain (DCSync)."""
+    from fixitems import BUILTIN_SOURCES
+    paths = []
+    for src, tgt, data in G.edges(data=True):
+        if data.get("edge_type") != "DCSync":
+            continue
+        src_data, tgt_data = G.nodes.get(src, {}), G.nodes.get(tgt, {})
+        src_sam = src_data.get("sam", src)
+        if str(src_sam).lower() in BUILTIN_SOURCES:
+            continue
+        tgt_sam = tgt_data.get("sam", tgt)
+        edge_info = {"from": src_sam, "from_type": src_data.get("object_type", "Unknown"),
+                     "to": tgt_sam, "to_type": tgt_data.get("object_type", "Domain"),
+                     "type": "DCSync", "label": "DCSync"}
+        paths.append({
+            "path": [src_sam, tgt_sam],
+            "path_dns": [src, tgt],
+            "edges": [edge_info],
+            "chain": _format_chain([edge_info]),
+            "severity": "Critical",
+            "description": (f"{src_sam} holds the directory replication rights on {tgt_sam}. It can ask a domain "
+                            f"controller for every password hash in the domain (DCSync), including krbtgt."),
+            "mitre_techniques": get_techniques_for_path([edge_info], path_type="dcsync_rights", extra=["T1003.006"]),
+            "length": 1,
+            "source": src_sam,
+            "target": tgt_sam,
+            "target_type": "Domain",
+            "path_type": "dcsync_rights",
+        })
+    return paths
+
+
 # ── Main entry ────────────────────────────────────────────────────────────────
 
 def run_full_discovery(G: nx.DiGraph, _hvt_nodes: List[str],
@@ -631,13 +733,16 @@ def run_full_discovery(G: nx.DiGraph, _hvt_nodes: List[str],
 
     DETECTORS = [
         ("dcsync_risk",               detect_dcsync_risk),
+        ("dcsync_rights",             detect_dcsync_rights),
         ("acl_abuse_paths",            detect_acl_abuse_paths),
         ("kerberoast_paths",           detect_kerberoast_to_admin_paths),
+        # multi-hop chains; a 1-hop route already reported above keeps its more specific type
         ("domain_admin_paths",         detect_domain_admin_paths),
         ("unconstrained_delegation",   detect_unconstrained_delegation),
         ("password_never_expires",     detect_password_never_expires_admin),
         ("lateral_movement",           detect_lateral_movement),
         ("constrained_delegation",     detect_constrained_delegation),
+        ("trust_sid_history",          detect_trust_paths),
         ("rbcd",                       detect_rbcd),
     ]
 
@@ -657,7 +762,10 @@ def run_full_discovery(G: nx.DiGraph, _hvt_nodes: List[str],
     except Exception as exc:
         logger.error(f"[attack_paths] detector 'gpo_abuse' failed: {exc}", exc_info=True)
 
-    all_paths.sort(key=lambda p: (SEVERITY_ORDER.get(p["severity"], 4), p["length"]))
+    # Exploit-cost ranking: within a severity band, easier-to-abuse paths come first.
+    for p in all_paths:
+        p.update(path_rank_metrics(p))
+    all_paths.sort(key=lambda p: (SEVERITY_ORDER.get(p["severity"], 4), p.get("exploit_cost", 99), p["length"]))
     logger.info(f"Total attack paths discovered: {len(all_paths)}")
     return all_paths
 
@@ -681,3 +789,18 @@ def find_all_paths_dfs(G: nx.DiGraph, source: str, target: str, max_depth: int =
     if source not in G or target not in G: return []
     dfs(source, [source], {source})
     return sorted(all_p, key=len)
+
+
+# ── Weighted (exploit-cost) shortest path ─────────────────────────────────────
+
+def edge_abuse_cost(edge_data: Dict[str, Any]) -> int:
+    """Cost of traversing an edge: how hard the permission is for an attacker to abuse."""
+    return EDGE_ABUSE_COST.get(edge_data.get("edge_type", ""), DEFAULT_EDGE_COST)
+
+
+def find_weighted_shortest_path(G: nx.DiGraph, source: str, target: str) -> Optional[List[str]]:
+    """Cheapest path by abuse cost (Dijkstra) instead of fewest hops."""
+    try:
+        return nx.dijkstra_path(G, source, target, weight=lambda u, v, d: edge_abuse_cost(d))
+    except (nx.NetworkXNoPath, nx.NodeNotFound):
+        return None

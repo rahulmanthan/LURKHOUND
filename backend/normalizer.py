@@ -259,7 +259,7 @@ def normalize_acls(acls: List[Dict], all_objects: List[Dict]) -> List[Dict]:
         source_name = dn_name_map.get(source, extract_cn_from_dn(acl.get('source', '')))
         target_name = dn_name_map.get(target, extract_cn_from_dn(acl.get('target', '')))
 
-        normalized.append({
+        item = {
             "source": source,
             "source_name": source_name,
             "target": target,
@@ -267,7 +267,10 @@ def normalize_acls(acls: List[Dict], all_objects: List[Dict]) -> List[Dict]:
             "permission": perm,
             "source_type": source_type,
             "target_type": target_type
-        })
+        }
+        if acl.get('evidence'):
+            item["evidence"] = acl['evidence']
+        normalized.append(item)
 
     return normalized
 
@@ -275,6 +278,28 @@ def normalize_acls(acls: List[Dict], all_objects: List[Dict]) -> List[Dict]:
 def build_dn_to_object_map(all_objects: List[Dict]) -> Dict[str, Dict]:
     """Build a dictionary mapping normalized DN to object."""
     return {obj['dn'].upper(): obj for obj in all_objects}
+
+
+def add_primary_group_memberships(users: List[Dict], groups: List[Dict], computers: List[Dict]) -> None:
+    """A user's primary group (normally Domain Users, RID 513) is not listed in memberOf, so add it.
+    Without this, rights granted to Domain Users / Domain Computers never reach anyone in the graph."""
+    group_by_sid = {str(g.get('sid', '')).upper(): g for g in groups if g.get('sid')}
+    added = 0
+    for obj in users + computers:
+        rid = str(obj.get('attributes', {}).get('primaryGroupID') or '').strip()
+        sid = str(obj.get('sid', ''))
+        if not rid.isdigit() or not sid.startswith('S-1-5-21-'):
+            continue
+        group = group_by_sid.get(f"{sid.rsplit('-', 1)[0]}-{rid}".upper())
+        if not group:
+            continue
+        if group['dn'] not in obj.setdefault('member_of', []):
+            obj['member_of'].append(group['dn'])
+            added += 1
+        if obj['dn'] not in group.setdefault('members', []):
+            group['members'].append(obj['dn'])
+    if added:
+        logger.info(f"Added {added} primary-group memberships")
 
 
 def validate_relationships(users: List[Dict], groups: List[Dict], computers: List[Dict]) -> None:
@@ -308,6 +333,7 @@ def normalize_all(raw_data: Dict) -> Dict:
     groups = normalize_groups(raw_data.get('groups', []))
     computers = normalize_computers(raw_data.get('computers', []))
 
+    add_primary_group_memberships(users, groups, computers)
     validate_relationships(users, groups, computers)
 
     all_objects = users + groups + computers
@@ -327,4 +353,10 @@ def normalize_all(raw_data: Dict) -> Dict:
         "ous": raw_data.get('ous', []),
         "trusts": raw_data.get('trusts', []),
         "password_policies": raw_data.get('password_policies', []),
+        "domain_info": raw_data.get('domain_info', {}),
+        "adcs": raw_data.get('adcs'),
+        "domains": [
+            {**d, "dn": normalize_dn(d.get("dn", "")), "name": str(d.get("name", "")).upper()}
+            for d in raw_data.get('domains', []) or [] if d.get("dn")
+        ],
     }

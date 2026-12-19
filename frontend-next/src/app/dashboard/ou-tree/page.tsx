@@ -1,54 +1,89 @@
 'use client'
-import { useState, useMemo } from 'react'
+import type { OrganizationalUnit, GroupPolicyObject } from '@/types'
+import { useState, useMemo, createContext, useContext } from 'react'
 import { useSession } from '@/context/SessionContext'
-import { ChevronRight, ChevronDown, FolderTree, Link2, Shield, FileText, Unlink } from 'lucide-react'
+import { ChevronRight, FolderTree, Folder, FolderOpen, Link2, Shield, FileText, Unlink, Users } from 'lucide-react'
 import clsx from 'clsx'
+import { AnimatedNumber } from '@/components/ui/motion'
+
+/* ── Tree-wide view state (visual selection + per-OU object counts) ── */
+const TreeCtx = createContext<{ selected: string | null; select: (dn: string) => void; counts: Map<string, number> }>({
+    selected: null, select: () => { }, counts: new Map(),
+})
 
 /* ── Tree Node Component ────────────────────────────────────────── */
 function OUNode({ ou, depth = 0 }: { ou: OUItem; depth?: number }) {
     const [expanded, setExpanded] = useState(depth < 2)
+    const { selected, select, counts } = useContext(TreeCtx)
     const hasChildren = ou.children.length > 0 || ou.linked_gpos.length > 0
+    const isSelected = selected === ou.dn
+    const objCount = counts.get(ou.dn.toUpperCase()) ?? 0
+    const FolderIcon = expanded && hasChildren ? FolderOpen : Folder
 
     return (
-        <div style={{ marginLeft: depth * 16 }}>
+        <div className="relative">
             <div
+                role="treeitem"
+                aria-expanded={hasChildren ? expanded : undefined}
+                aria-selected={isSelected}
+                tabIndex={0}
                 className={clsx(
-                    'flex items-center gap-2 py-2 px-2.5 rounded-md cursor-pointer transition-colors',
-                    'hover:bg-bg-raised/60 group'
+                    'relative flex items-center gap-2.5 py-2 pr-3 pl-2 rounded-md cursor-pointer transition-colors duration-150 group outline-none',
+                    'focus-visible:ring-2 focus-visible:ring-accent/40',
+                    isSelected ? 'bg-accent-muted' : 'hover:bg-bg-raised'
                 )}
-                onClick={() => setExpanded(e => !e)}
+                onClick={() => { setExpanded(e => !e); select(ou.dn) }}
+                onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setExpanded(x => !x); select(ou.dn) } }}
             >
-                {hasChildren ? (
-                    expanded ? <ChevronDown size={14} className="text-ink-muted transition-transform" />
-                        : <ChevronRight size={14} className="text-ink-muted transition-transform" />
-                ) : <span className="w-3.5" />}
-                <FolderTree size={14} className="text-yellow-400" />
-                <span className="text-sm font-medium text-ink">{ou.name}</span>
+                {isSelected && <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r bg-accent" />}
+                <span className="w-4 flex items-center justify-center flex-shrink-0">
+                    {hasChildren && (
+                        <ChevronRight size={14} className={clsx('text-ink-muted transition-transform duration-200', expanded && 'rotate-90')} />
+                    )}
+                </span>
+                <FolderIcon size={15} className="flex-shrink-0" style={{ color: '#F5B941' }} />
+                <span className={clsx('text-sm font-medium truncate', isSelected ? 'text-ink' : 'text-ink-subtle group-hover:text-ink')}>{ou.name}</span>
                 {ou.description && (
-                    <span className="text-[10px] text-ink-muted truncate max-w-[180px]">— {ou.description}</span>
+                    <span className="hidden md:inline text-xs text-ink-faint truncate max-w-[260px]">{ou.description}</span>
                 )}
-                {ou.linked_gpos.length > 0 && (
-                    <span className="text-[10px] font-medium text-accent ml-auto px-1.5 py-0.5 rounded-full" style={{ background: 'rgba(99,102,241,0.1)', border: '1px solid rgba(99,102,241,0.2)' }}>
-                        {ou.linked_gpos.length} GPO{ou.linked_gpos.length > 1 ? 's' : ''}
-                    </span>
-                )}
+                <span className="ml-auto flex items-center gap-1.5 flex-shrink-0">
+                    {ou.children.length > 0 && (
+                        <span title="Child OUs" className="inline-flex items-center gap-1 font-mono text-[11px] text-ink-muted px-1.5 py-0.5 rounded border border-bg-border bg-bg-base">
+                            <Folder size={10} />{ou.children.length}
+                        </span>
+                    )}
+                    {objCount > 0 && (
+                        <span title="Users, groups and computers in this OU" className="inline-flex items-center gap-1 font-mono text-[11px] text-ink-muted px-1.5 py-0.5 rounded border border-bg-border bg-bg-base">
+                            <Users size={10} />{objCount}
+                        </span>
+                    )}
+                    {ou.linked_gpos.length > 0 && (
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-accent px-1.5 py-0.5 rounded border border-accent-border bg-accent-muted">
+                            <Link2 size={10} />{ou.linked_gpos.length} GPO{ou.linked_gpos.length > 1 ? 's' : ''}
+                        </span>
+                    )}
+                </span>
             </div>
             {expanded && (
-                <div className="ml-4 border-l border-bg-border/50 pl-1">
+                <div className="ml-[17px] pl-3 border-l border-bg-border animate-lh-fade" role="group">
                     {ou.linked_gpos.map((gpo, i) => (
-                        <div key={i} className="flex items-center gap-2 py-1.5 px-3 ml-2 rounded-md hover:bg-bg-raised/30 transition-colors">
-                            <Link2 size={12} className="text-blue-400 flex-shrink-0" />
-                            <span className="text-xs text-ink-subtle">{gpo.name}</span>
+                        <div key={i} className="relative flex items-center gap-2.5 py-1.5 px-2 rounded-md hover:bg-bg-raised transition-colors">
+                            <span className="absolute -left-3 top-1/2 w-2.5 h-px bg-bg-border" />
+                            <FileText size={13} className="flex-shrink-0" style={{ color: '#7FA7D9' }} />
+                            <span className="text-[13px] text-ink-subtle truncate">{gpo.name}</span>
                             {gpo.enforced && (
-                                <span className="inline-flex items-center gap-1 text-[9px] font-bold text-red-400 bg-red-500/10 px-1.5 py-0.5 rounded border border-red-500/20">
-                                    <Shield size={8} />
+                                <span className="inline-flex items-center gap-1 font-mono text-[11px] font-bold tracking-[0.1em] text-accent bg-accent-muted px-1.5 py-0.5 rounded border border-accent-border">
+                                    <Shield size={9} />
                                     ENFORCED
                                 </span>
                             )}
                         </div>
                     ))}
                     {ou.children.map((child, i) => (
-                        <OUNode key={i} ou={child} depth={depth + 1} />
+                        <div key={i} className="relative">
+                            <span className="absolute -left-3 top-[18px] w-2.5 h-px bg-bg-border" />
+                            <OUNode ou={child} depth={depth + 1} />
+                        </div>
                     ))}
                 </div>
             )}
@@ -60,12 +95,12 @@ type LinkedGPO = { name: string; dn: string; enforced: boolean }
 type OUItem = { name: string; dn: string; description: string; linked_gpos: LinkedGPO[]; children: OUItem[] }
 
 /* ── Build Tree ─────────────────────────────────────────────────── */
-function buildOUTree(ous: any[], gpos: any[]): OUItem[] {
+function buildOUTree(ous: OrganizationalUnit[], gpos: GroupPolicyObject[]): OUItem[] {
     // Map GPO DN -> display name
     const gpoDnToName: Record<string, string> = {}
     for (const g of gpos) {
         const dn = (g.dn || '').toUpperCase()
-        gpoDnToName[dn] = g.display_name || g.name || dn
+        gpoDnToName[dn] = g.display_name || dn
     }
 
     // Build flat items
@@ -73,7 +108,7 @@ function buildOUTree(ous: any[], gpos: any[]): OUItem[] {
         name: ou.name || ou.dn,
         dn: ou.dn,
         description: ou.description || '',
-        linked_gpos: (ou.linked_gpos || []).map((lg: any) => ({
+        linked_gpos: (ou.linked_gpos || []).map(lg => ({
             name: gpoDnToName[(lg.dn || '').toUpperCase()] || lg.dn,
             dn: lg.dn,
             enforced: lg.enforced || false,
@@ -99,13 +134,34 @@ function buildOUTree(ous: any[], gpos: any[]): OUItem[] {
     return roots
 }
 
+function Stat({ label, value, color }: { label: string; value: number; color?: string }) {
+    return (
+        <div className="lh-panel px-5 py-4">
+            <p className="lh-label mb-2">{label}</p>
+            <AnimatedNumber value={value} className="text-[28px] leading-none" style={{ color: color ?? '#ECECF1' }} />
+        </div>
+    )
+}
+
 /* ── Main Page ──────────────────────────────────────────────────── */
 export default function OUTreePage() {
     const { session } = useSession()
-    const ous = (session as any)?.ous ?? []
-    const gpos = (session as any)?.gpos ?? []
+    const ous = useMemo(() => session?.ous ?? [], [session])
+    const gpos = useMemo(() => session?.gpos ?? [], [session])
+    const [selected, setSelected] = useState<string | null>(null)
 
     const tree = useMemo(() => buildOUTree(ous, gpos), [ous, gpos])
+
+    // Direct object count per OU (users, groups, computers whose parent DN is the OU)
+    const counts = useMemo(() => {
+        const m = new Map<string, number>()
+        const all = [...(session?.users ?? []), ...(session?.groups ?? []), ...(session?.computers ?? [])]
+        for (const o of all) {
+            const parent = (o.dn || '').split(',').slice(1).join(',').toUpperCase()
+            if (parent) m.set(parent, (m.get(parent) ?? 0) + 1)
+        }
+        return m
+    }, [session])
 
     // Find which GPOs are linked vs unlinked
     const linkedGpoDns = useMemo(() => {
@@ -119,70 +175,98 @@ export default function OUTreePage() {
     }, [ous])
 
     const gpoItems = useMemo(() => {
-        return gpos.map((g: any) => ({
-            name: g.display_name || g.name || g.dn,
+        return gpos.map(g => ({
+            name: g.display_name || g.dn,
             dn: g.dn,
             linked: linkedGpoDns.has((g.dn || '').toUpperCase()),
             linkedTo: ous
-                .filter((ou: any) => (ou.linked_gpos || []).some((lg: any) => (lg.dn || '').toUpperCase() === (g.dn || '').toUpperCase()))
-                .map((ou: any) => ou.name || ou.dn),
+                .filter(ou => (ou.linked_gpos || []).some(lg => (lg.dn || '').toUpperCase() === (g.dn || '').toUpperCase()))
+                .map(ou => ou.name || ou.dn),
         }))
     }, [gpos, linkedGpoDns, ous])
 
+    const unlinked = gpoItems.filter(g => !g.linked).length
+
     return (
-        <div className="space-y-5">
-            <div>
-                <h2 className="text-lg font-semibold text-ink">OU Tree</h2>
-                <p className="text-sm text-ink-muted">
-                    {ous.length} OU{ous.length !== 1 ? 's' : ''} &middot; {gpos.length} GPO{gpos.length !== 1 ? 's' : ''}
+        <div className="space-y-6">
+            <header className="animate-lh-rise">
+                <p className="lh-label lh-eyebrow">Directory structure</p>
+                <h1 className="lh-page-title">Organizational units</h1>
+                <p className="lh-page-desc">
+                    How the domain is organised, and which Group Policy Objects apply where.
                 </p>
+            </header>
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 lh-stagger">
+                <Stat label="OUs" value={ous.length} />
+                <Stat label="GPOs" value={gpos.length} color="#7FA7D9" />
+                <Stat label="Linked GPOs" value={gpos.length - unlinked} color="#54D98C" />
+                <Stat label="Unlinked GPOs" value={unlinked} color={unlinked > 0 ? '#F5B941' : '#ECECF1'} />
             </div>
 
             {/* OU Hierarchy */}
-            <div className="card">
-                <p className="text-xs font-semibold uppercase tracking-wide text-ink-muted mb-3 flex items-center gap-2">
-                    <FolderTree size={13} className="text-yellow-400" />
-                    Organizational Units
-                </p>
+            <section className="lh-panel p-6 animate-lh-rise" style={{ animationDelay: '120ms' }}>
+                <header className="flex items-center gap-3 mb-4">
+                    <FolderTree size={15} style={{ color: '#F5B941' }} />
+                    <h3 className="lh-label">OU hierarchy</h3>
+                    <span className="font-mono text-[11px] text-ink-faint">{ous.length} OU{ous.length !== 1 ? 's' : ''} &middot; {gpos.length} GPO{gpos.length !== 1 ? 's' : ''}</span>
+                </header>
                 {tree.length > 0 ? (
-                    tree.map((root, i) => <OUNode key={i} ou={root} />)
+                    <TreeCtx.Provider value={{ selected, select: setSelected, counts }}>
+                        <div role="tree" aria-label="Organizational units" className="overflow-x-auto">
+                            <div className="min-w-[520px]">
+                                {tree.map((root, i) => <OUNode key={i} ou={root} />)}
+                            </div>
+                        </div>
+                    </TreeCtx.Provider>
                 ) : (
-                    <div className="flex flex-col items-center py-12 text-ink-muted">
-                        <FolderTree size={32} className="mb-2 opacity-40" />
-                        <p className="text-sm">No OUs found. Connect to a domain to enumerate Organizational Units.</p>
+                    <div className="flex flex-col items-center py-14 text-center gap-3">
+                        <div className="w-12 h-12 rounded-xl border border-bg-border bg-bg-raised flex items-center justify-center">
+                            <FolderTree size={20} className="text-ink-faint" />
+                        </div>
+                        <p className="text-sm text-ink-subtle">No OUs found</p>
+                        <p className="text-xs text-ink-faint">Connect to a domain to enumerate Organizational Units.</p>
                     </div>
                 )}
-            </div>
+                {selected && (
+                    <div className="mt-4 pt-4 border-t border-bg-line flex items-start gap-3 animate-lh-fade">
+                        <span className="lh-label flex-shrink-0 pt-0.5">Selected</span>
+                        <span className="font-mono text-xs text-ink-subtle break-all">{selected}</span>
+                    </div>
+                )}
+            </section>
 
             {/* All GPOs */}
             {gpoItems.length > 0 && (
-                <div className="card">
-                    <p className="text-xs font-semibold uppercase tracking-wide text-ink-muted mb-3 flex items-center gap-2">
-                        <FileText size={13} className="text-blue-400" />
-                        All Group Policy Objects ({gpoItems.length})
-                    </p>
-                    <div className="space-y-1">
-                        {gpoItems.map((gpo: any, i: number) => (
-                            <div key={i} className="flex items-center gap-3 py-2 px-3 rounded-md hover:bg-bg-raised/50 transition-colors border-b border-bg-border/20 last:border-0">
-                                <FileText size={13} className={gpo.linked ? 'text-blue-400' : 'text-ink-muted/40'} />
-                                <span className="text-sm text-ink font-medium flex-1">{gpo.name}</span>
+                <section className="lh-panel p-6 animate-lh-rise" style={{ animationDelay: '180ms' }}>
+                    <header className="flex items-center gap-3 mb-4">
+                        <FileText size={15} style={{ color: '#7FA7D9' }} />
+                        <h3 className="lh-label">All Group Policy Objects</h3>
+                        <span className="font-mono text-[11px] text-ink-faint">{gpoItems.length}</span>
+                    </header>
+                    <div className="lh-stagger">
+                        {gpoItems.map((gpo, i) => (
+                            <div key={i} className="flex items-center gap-3 py-2.5 px-3 rounded-md hover:bg-bg-raised transition-colors border-b border-bg-line last:border-0">
+                                <FileText size={14} className="flex-shrink-0" style={{ color: gpo.linked ? '#7FA7D9' : '#8B8B97' }} />
+                                <span className="text-sm text-ink font-medium flex-1 min-w-0 truncate">{gpo.name}</span>
                                 {gpo.linked ? (
-                                    <span className="inline-flex items-center gap-1 text-[10px] font-medium text-green-400 bg-green-500/10 px-2 py-0.5 rounded-full border border-green-500/20">
-                                        <Link2 size={9} />
-                                        Linked to {gpo.linkedTo.join(', ')}
+                                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-md border max-w-[55%] truncate"
+                                        style={{ color: '#54D98C', background: 'rgba(84,217,140,0.08)', borderColor: 'rgba(84,217,140,0.3)' }}>
+                                        <Link2 size={10} className="flex-shrink-0" />
+                                        <span className="truncate">Linked to {gpo.linkedTo.join(', ')}</span>
                                     </span>
                                 ) : (
-                                    <span className="inline-flex items-center gap-1 text-[10px] font-medium text-ink-muted bg-bg-raised px-2 py-0.5 rounded-full border border-bg-border">
-                                        <Unlink size={9} />
+                                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-md border"
+                                        style={{ color: '#F5B941', background: 'rgba(245,185,65,0.08)', borderColor: 'rgba(245,185,65,0.3)' }}>
+                                        <Unlink size={10} />
                                         Not linked to any OU
                                     </span>
                                 )}
                             </div>
                         ))}
                     </div>
-                </div>
+                </section>
             )}
         </div>
     )
 }
-

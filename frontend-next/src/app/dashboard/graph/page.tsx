@@ -1,236 +1,74 @@
 'use client'
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { useSession } from '@/context/SessionContext'
-import { Maximize2, RotateCcw, Search, X, Shield, Monitor, Users, User, Eye, EyeOff } from 'lucide-react'
+import { Maximize2, RotateCcw, Search, X, Eye, EyeOff, Plus, Minus, Network, GitBranch, Circle, Target, Share2, Sparkles, Box, Layers, Globe, Orbit, Square } from 'lucide-react'
+import { useMemo } from 'react'
+import Graph3D, { type Graph3DHandle } from '@/components/graph3d/Graph3D'
+import { ObjectInspector, Graph3DHint } from '@/components/graph3d/ObjectInspector'
+import type { LayoutName } from '@/components/graph3d/engine'
+import type { DescNode } from '@/components/graph3d/describe'
+import { AnimatedNumber, LiveDot } from '@/components/ui/motion'
+import { crimsonGraphStyles, GRAPH_CANVAS_STYLE } from '@/components/graph/theme'
+import { GraphLegendCard, NodeDetailsCard, GraphHintCard, type GraphNodeInfo } from '@/components/graph/GraphLegend'
 
 /* ── Layouts ────────────────────────────────────────────────────── */
 const LAYOUTS = [
-    { value: 'breadthfirst', label: 'Hierarchy' },
-    { value: 'cose', label: 'Force‑Directed' },
-    { value: 'circle', label: 'Circle' },
-    { value: 'concentric', label: 'Concentric' },
+    { value: 'cose', label: 'Force', icon: Share2 },
+    { value: 'breadthfirst', label: 'Hierarchy', icon: GitBranch },
+    { value: 'circle', label: 'Circle', icon: Circle },
+    { value: 'concentric', label: 'Concentric', icon: Target },
 ]
 
-/* ── Colour palette (matches reference) ─────────────────────────── */
-const PAL = {
-    bg: '#0c0e12',
-    user: '#ef4444',       // red
-    group: '#ffb95f',      // amber
-    computer: '#22d3ee',   // cyan-diamond
-    dc: '#f97316',         // orange star
-    hvt: '#ef4444',        // red
-    admin: '#f97316',      // orange
-    unknown: '#86948a',    // muted
-    edge: {
-        MemberOf: '#ef4444',
-        AdminTo: '#ef4444',
-        GenericAll: '#ef4444',
-        GenericWrite: '#f97316',
-        WriteDACL: '#f97316',
-        WriteOwner: '#eab308',
-        ForceChangePassword: '#ef4444',
-        default: '#3c4a42',
-    },
+/** 3D layouts: each one tells a different story about the same graph. */
+const LAYOUTS_3D: { value: LayoutName; label: string; icon: typeof Share2 }[] = [
+    { value: 'force', label: 'Force', icon: Share2 },
+    { value: 'tiers', label: 'Tiers', icon: Layers },
+    { value: 'sphere', label: 'Sphere', icon: Globe },
+    { value: 'rings', label: 'Rings', icon: Orbit },
+]
+
+const COSE_OPTS = {
+    nodeRepulsion: () => 520000, idealEdgeLength: () => 95, nodeOverlap: 24,
+    edgeElasticity: () => 100, gravity: 0.9, randomize: false, componentSpacing: 80,
 }
 
-/* ── Cytoscape stylesheet (hollow outline nodes like reference) ── */
+type NodeInfo = GraphNodeInfo
+
+/* ── Motion layer ────────────────────────────────────────────────
+ * Layered on top of the Crimson theme without changing it:
+ *  - abusable permissions are drawn as dashes that flow toward their target
+ *  - DCs and high-value targets breathe with a slow halo pulse
+ *  - the selected node's connections light up and flow
+ * Everything is driven by one throttled requestAnimationFrame loop and can be
+ * switched off (and is off by default when the OS asks for reduced motion). */
+const ABUSABLE_EDGES = new Set(['AdminTo', 'GenericAll', 'GenericWrite', 'WriteDACL', 'WriteOwner', 'ForceChangePassword'])
+const DASH = [6, 5]
+const DASH_PERIOD = DASH[0] + DASH[1]   // offset wraps at the pattern length for a seamless loop
+const MAX_FLOWING_EDGES = 600           // above this, skip the flow effect to keep panning smooth
+const FRAME_MS = 33                     // ~30 fps is plenty for ambient motion
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function cyStyles(): any[] {
-    return [
-        // ── Base node: hollow style ──
-        {
-            selector: 'node',
-            style: {
-                'background-color': PAL.bg,        // transparent-look (matches canvas)
-                'background-opacity': 0.15,
-                width: 44, height: 44,
-                label: 'data(displayLabel)',
-                'font-size': '11px',
-                'font-family': '"Segoe UI", Inter, system-ui, sans-serif',
-                'font-weight': '600',
-                color: '#94a3b8',
-                'text-valign': 'bottom',
-                'text-halign': 'center',
-                'text-margin-y': 7,
-                'text-max-width': '120px',
-                'text-wrap': 'ellipsis',
-                'text-transform': 'uppercase',
-                'text-outline-width': 2,
-                'text-outline-color': PAL.bg,
-                'text-outline-opacity': 0.9,
-                'border-width': 2.5,
-                'border-color': PAL.unknown,
-                'border-opacity': 0.9,
-            },
-        },
-        // ── User: blue circle (hollow) ──
-        {
-            selector: 'node[type="User"]',
-            style: {
-                shape: 'ellipse',
-                'border-color': PAL.user,
-                'background-color': PAL.user,
-                'background-opacity': 0.08,
-                color: PAL.user,
-            },
-        },
-        // ── Group: purple square (hollow) ──
-        {
-            selector: 'node[type="Group"]',
-            style: {
-                shape: 'round-rectangle',
-                'border-color': PAL.group,
-                'background-color': PAL.group,
-                'background-opacity': 0.08,
-                color: PAL.group,
-            },
-        },
-        // ── Computer: cyan diamond (hollow) ──
-        {
-            selector: 'node[type="Computer"]',
-            style: {
-                shape: 'diamond',
-                'border-color': PAL.computer,
-                'background-color': PAL.computer,
-                'background-opacity': 0.08,
-                color: PAL.computer,
-            },
-        },
-        // ── Domain Controller: amber star ──
-        {
-            selector: 'node[?isDC]',
-            style: {
-                shape: 'star',
-                width: 60, height: 60,
-                'border-color': PAL.dc,
-                'border-width': 3,
-                'background-color': PAL.dc,
-                'background-opacity': 0.25,
-                color: PAL.dc,
-                'font-weight': 'bold',
-                'font-size': '12px',
-            },
-        },
-        // ── High-Value Target: red filled ──
-        {
-            selector: 'node[?isHvt]',
-            style: {
-                'border-color': PAL.hvt,
-                'border-width': 3,
-                'background-color': PAL.hvt,
-                'background-opacity': 0.3,
-                width: 48, height: 48,
-                color: PAL.hvt,
-                'font-weight': 'bold',
-                'font-size': '11px',
-            },
-        },
-        // ── Admin: orange accent border ──
-        {
-            selector: 'node[?isAdmin]',
-            style: { 'border-color': PAL.admin, 'border-width': 3, color: PAL.admin },
-        },
-        // ── Selected ──
-        {
-            selector: ':selected',
-            style: {
-                'border-width': 3, 'border-color': '#818cf8',
-                'background-opacity': 0.3,
-                'shadow-blur': 18, 'shadow-color': '#818cf8', 'shadow-opacity': 0.8,
-                'shadow-offset-x': 0, 'shadow-offset-y': 0,
-                color: '#e2e8f0',
-            },
-        },
-        // ── Highlighted ──
-        {
-            selector: '.highlighted',
-            style: { opacity: 1, 'border-width': 2.5, 'background-opacity': 0.25, color: '#e2e8f0' },
-        },
-        // ── Dimmed ──
-        { selector: '.dimmed', style: { opacity: 0.06 } },
-        // ── Search match ──
-        {
-            selector: '.found',
-            style: {
-                opacity: 1, 'border-width': 3, 'border-color': '#22c55e',
-                'background-opacity': 0.3,
-                'shadow-blur': 18, 'shadow-color': '#22c55e', 'shadow-opacity': 1,
-                'shadow-offset-x': 0, 'shadow-offset-y': 0,
-            },
-        },
-        // ── Edges ──
-        {
-            selector: 'edge',
-            style: {
-                width: 1.5, 'line-color': PAL.edge.default,
-                'target-arrow-color': PAL.edge.default,
-                'target-arrow-shape': 'triangle', 'arrow-scale': 0.85,
-                'curve-style': 'bezier',
-                label: 'data(etype)', 'font-size': '8px',
-                'font-family': '"JetBrains Mono", monospace',
-                color: '#475569', 'text-rotation': 'autorotate',
-                'text-background-color': PAL.bg, 'text-background-opacity': 0.85,
-                'text-background-padding': '2px',
-                opacity: 0.5,
-            },
-        },
-        // Edge colours by type
-        ...Object.entries(PAL.edge)
-            .filter(([k]) => k !== 'default')
-            .map(([type, color]) => ({
-                selector: `edge[etype="${type}"]`,
-                style: {
-                    'line-color': color, 'target-arrow-color': color,
-                    width: ['AdminTo', 'GenericAll'].includes(type) ? 2.5 : 1.5,
-                    color, opacity: 0.6,
-                },
-            })),
-        { selector: 'edge.dimmed', style: { opacity: 0.03 } },
-        { selector: 'edge.highlighted', style: { opacity: 1, width: 2.5 } },
-    ]
-}
+const MOTION_STYLES: any[] = [
+    // the pulse is animated per frame, so don't let the theme's 220 ms transition smear it
+    { selector: 'node[?isDC], node[?isHvt]', style: { 'transition-property': 'opacity, border-width, border-color, background-opacity' } },
+    { selector: 'edge.flow', style: { 'line-style': 'dashed', 'line-dash-pattern': DASH, opacity: 0.7, width: 1.6 } },
+    { selector: 'edge.flow-hot', style: { 'line-style': 'dashed', 'line-dash-pattern': DASH, opacity: 1, width: 2.6, 'text-opacity': 1, 'z-index': 98 } },
+    // keep the theme's focus states winning over the flow styles above
+    { selector: 'edge.hovered', style: { opacity: 1, width: 2.2, 'text-opacity': 1, 'z-index': 99 } },
+    { selector: 'edge.dimmed', style: { opacity: 0.04, 'text-opacity': 0 } },
+]
 
-/* ── Detail panel ───────────────────────────────────────────────── */
-type NodeInfo = {
-    id: string; label: string; type: string
-    isDC: boolean; isHvt: boolean; isAdmin: boolean
-    degree: number; inbound: number; outbound: number
-}
+/* ── Main ────────────────────────────────────────────────────────── */
+function truncate(s: string, max = 22) { return s.length > max ? s.slice(0, max) + '…' : s }
 
-function DetailPanel({ info, onClose }: { info: NodeInfo; onClose: () => void }) {
-    const Ic: Record<string, React.ElementType> = { User: User, Group: Users, Computer: Monitor }
-    const Icon = Ic[info.type] ?? Shield
-    const tc: Record<string, string> = { User: 'text-blue-400', Group: 'text-purple-400', Computer: 'text-cyan-400' }
+function Stat({ label, value, color }: { label: string; value: number; color?: string }) {
     return (
-        <div className="w-60 flex-shrink-0 card overflow-y-auto flex flex-col gap-3">
-            <div className="flex items-start justify-between">
-                <div className="flex items-center gap-2">
-                    <Icon size={16} className={tc[info.type] ?? 'text-ink-muted'} />
-                    <span className="text-xs font-semibold uppercase tracking-wide text-ink-muted">{info.type}</span>
-                </div>
-                <button onClick={onClose} className="text-ink-muted hover:text-ink transition-colors"><X size={14} /></button>
-            </div>
-            <p className="font-mono text-sm font-bold text-ink break-all leading-snug">{info.label}</p>
-            <div className="flex flex-wrap gap-1.5">
-                {info.isDC && <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-400 border border-amber-500/30">DC</span>}
-                {info.isHvt && <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-500/15 text-red-400 border border-red-500/30">HVT</span>}
-                {info.isAdmin && <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-orange-500/15 text-orange-400 border border-orange-500/30">ADMIN</span>}
-            </div>
-            <div className="sep" />
-            <dl className="space-y-2 text-xs">
-                {([['Connections', info.degree], ['Inbound', info.inbound], ['Outbound', info.outbound]] as const).map(([k, v]) => (
-                    <div key={k} className="flex justify-between">
-                        <dt className="text-ink-muted">{k}</dt>
-                        <dd className="font-mono font-bold text-ink">{v}</dd>
-                    </div>
-                ))}
-            </dl>
+        <div className="flex flex-col">
+            <span className="text-[11px] text-ink-faint">{label}</span>
+            <AnimatedNumber value={value} className="text-xl text-ink leading-tight" style={color ? { color } : undefined} />
         </div>
     )
 }
-
-/* ── Main ────────────────────────────────────────────────────────── */
-function truncate(s: string, max = 20) { return s.length > max ? s.slice(0, max) + '…' : s }
 
 export default function GraphPage() {
     const { session } = useSession()
@@ -240,12 +78,47 @@ export default function GraphPage() {
     const [layout, setLayout] = useState('cose')
     const [nodeCount, setNodeCount] = useState(0)
     const [edgeCount, setEdgeCount] = useState(0)
+    const [typeCounts, setTypeCounts] = useState<Record<string, number>>({})
     const [search, setSearch] = useState('')
+    const [matchCount, setMatchCount] = useState<number | null>(null)
     const [selectedNode, setSelectedNode] = useState<NodeInfo | null>(null)
     const [hideOrphans, setHideOrphans] = useState(true)
+    const [motion, setMotion] = useState(true)
+    const [cyReady, setCyReady] = useState(0)
+    const motionRef = useRef(true)
+    motionRef.current = motion
+    const [view, setView] = useState<'3d' | '2d'>('3d')
+    const [layout3d, setLayout3d] = useState<LayoutName>('force')
+    const [selected3d, setSelected3d] = useState<string | null>(null)
+    const g3Ref = useRef<Graph3DHandle>(null)
+
+    // 3D graph data (memoised so the engine only rebuilds when the scan changes)
+    const nodes3d = useMemo(() => (session?.graph?.nodes ?? []).map(n => ({
+        id: String(n.id),
+        label: String(n.label || n.sam || n.id).replace(/^CN=/i, ''),
+        type: String(n.object_type ?? 'Unknown'),
+        isDC: !!n.is_domain_controller,
+        isHvt: !!n.is_hvt && !n.is_domain_controller,
+        isAdmin: !!n.is_admin,
+    })), [session])
+    const edges3d = useMemo(() => (session?.graph?.edges ?? []).map(e => ({
+        source: String(e.source), target: String(e.target), type: String(e.type ?? ''),
+    })), [session])
+    const nodeMap3d = useMemo(() => new Map<string, DescNode>(nodes3d.map(n => [n.id, n])), [nodes3d])
+    const selectedNode3d = selected3d ? nodeMap3d.get(selected3d) ?? null : null
+    const selectedPathCount = useMemo(() => {
+        if (!selectedNode3d) return 0
+        const name = selectedNode3d.label.toUpperCase()
+        return (session?.attack_paths ?? []).filter(p => (p.path ?? []).some(x => String(x).toUpperCase() === name)).length
+    }, [selectedNode3d, session])
+
+    // Respect the OS "reduce motion" setting (checked after mount to avoid a hydration mismatch).
+    useEffect(() => {
+        try { if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) setMotion(false) } catch { /* */ }
+    }, [])
 
     useEffect(() => {
-        if (!session?.graph?.nodes?.length || !containerRef.current) return
+        if (view !== '2d' || !session?.graph?.nodes?.length || !containerRef.current) return
         let cancelled = false
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         let localCy: any = null
@@ -262,21 +135,36 @@ export default function GraphPage() {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             try { const el2 = containerRef.current as any; if (el2._private) delete el2._private } catch { /* */ }
 
+            // Degree per node (used to size nodes: busier nodes are slightly larger)
+            const deg = new Map<string, number>()
+            for (const e of ge) {
+                deg.set(String(e.source), (deg.get(String(e.source)) ?? 0) + 1)
+                deg.set(String(e.target), (deg.get(String(e.target)) ?? 0) + 1)
+            }
+
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const elements: any[] = []
+            const counts: Record<string, number> = { User: 0, Group: 0, Computer: 0, DC: 0, HVT: 0, Admin: 0 }
             for (const n of gn) {
                 const raw = String(n.label ?? n.sam ?? n.id ?? '')
                 const isDC = !!(n.is_domain_controller)
+                const type = String(n.object_type ?? 'Unknown')
+                const isHvt = !!(n.is_hvt) && !isDC
+                const isAdmin = !!(n.is_admin)
+                if (deg.get(String(n.id))) {
+                    if (type in counts) counts[type]++
+                    if (isDC) counts.DC++
+                    if (isHvt) counts.HVT++
+                    if (isAdmin) counts.Admin++
+                }
                 elements.push({
                     group: 'nodes',
                     data: {
                         id: String(n.id),
                         displayLabel: truncate(raw.replace(/^CN=/i, '')),
                         fullLabel: raw,
-                        type: String(n.object_type ?? 'Unknown'),
-                        isDC,
-                        isHvt: !!(n.is_hvt) && !isDC,
-                        isAdmin: !!(n.is_admin),
+                        type, isDC, isHvt, isAdmin,
+                        deg: deg.get(String(n.id)) ?? 0,
                     },
                 })
             }
@@ -289,6 +177,7 @@ export default function GraphPage() {
             }
 
             setEdgeCount(ge.length)
+            setTypeCounts(counts)
 
             // Track connected node IDs for orphan filtering
             const connectedIds = new Set<string>()
@@ -296,6 +185,7 @@ export default function GraphPage() {
                 connectedIds.add(String(e.source))
                 connectedIds.add(String(e.target))
             }
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const connectedCount = elements.filter((el: any) => el.group === 'nodes' && connectedIds.has(el.data.id)).length
             setNodeCount(connectedCount)
 
@@ -303,18 +193,9 @@ export default function GraphPage() {
                 localCy = Cytoscape({
                     container: containerRef.current,
                     elements,
-                    style: cyStyles(),
+                    style: [...crimsonGraphStyles({ labelKey: 'displayLabel', sizeByDegree: true }), ...MOTION_STYLES],
                     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                    layout: {
-                        name: 'cose',
-                        padding: 80,
-                        nodeRepulsion: () => 1800000,
-                        idealEdgeLength: () => 160,
-                        edgeElasticity: () => 100,
-                        gravity: 0.4,
-                        animate: false,
-                        randomize: false,
-                    } as any,
+                    layout: { name: 'cose', padding: 80, ...COSE_OPTS, animate: false } as any,
                     userZoomingEnabled: true,
                     wheelSensitivity: 0.2,
                     minZoom: 0.02,
@@ -327,31 +208,97 @@ export default function GraphPage() {
                 localCy.on('tap', 'node', (evt: any) => {
                     const node = evt.target
                     const hood = node.closedNeighborhood()
-                    localCy.elements().addClass('dimmed').removeClass('highlighted')
-                    hood.removeClass('dimmed').addClass('highlighted')
-                    node.removeClass('dimmed').select()
+                    localCy.batch(() => {
+                        localCy.elements().addClass('dimmed').removeClass('highlighted')
+                        hood.removeClass('dimmed').addClass('highlighted')
+                        node.removeClass('dimmed').select()
+                        localCy.edges().removeClass('flow-hot')
+                        if (motionRef.current) hood.edges().addClass('flow-hot')
+                    })
+                    if (motionRef.current) {
+                        localCy.animate({ fit: { eles: hood, padding: 140 } }, { duration: 650, easing: 'ease-in-out-cubic' })
+                    }
                     const d = node.data()
+                    const relMap = new Map<string, number>()
+                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                    node.connectedEdges().forEach((e: any) => {
+                        const t = e.data('etype') || 'Other'
+                        relMap.set(t, (relMap.get(t) ?? 0) + 1)
+                    })
                     setSelectedNode({
                         id: d.id, label: d.fullLabel || d.displayLabel, type: d.type,
                         isDC: !!d.isDC, isHvt: !!d.isHvt, isAdmin: !!d.isAdmin,
                         degree: node.degree(false), inbound: node.indegree(false), outbound: node.outdegree(false),
+                        rels: Array.from(relMap, ([type, count]) => ({ type, count })).sort((a, b) => b.count - a.count),
                     })
                 })
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 localCy.on('tap', (evt: any) => {
                     if (evt.target === localCy) {
-                        localCy.elements().removeClass('dimmed highlighted found').unselect()
+                        localCy.elements().removeClass('dimmed highlighted found flow-hot').unselect()
                         setSelectedNode(null)
+                        setMatchCount(null)
                     }
                 })
-                localCy.on('mouseover', 'node', () => { if (containerRef.current) containerRef.current.style.cursor = 'pointer' })
-                localCy.on('mouseout', 'node', () => { if (containerRef.current) containerRef.current.style.cursor = 'default' })
+                // Hover: show edge labels for the hovered edge / the hovered node's edges
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                localCy.on('mouseover', 'node', (evt: any) => {
+                    if (containerRef.current) containerRef.current.style.cursor = 'pointer'
+                    evt.target.addClass('hovered'); evt.target.connectedEdges().addClass('hovered')
+                })
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                localCy.on('mouseout', 'node', (evt: any) => {
+                    if (containerRef.current) containerRef.current.style.cursor = 'default'
+                    evt.target.removeClass('hovered'); evt.target.connectedEdges().removeClass('hovered')
+                })
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                localCy.on('mouseover', 'edge', (evt: any) => { evt.target.addClass('hovered') })
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                localCy.on('mouseout', 'edge', (evt: any) => { evt.target.removeClass('hovered') })
                 cyRef.current = localCy
 
                 // Remove orphan nodes by default and cache them
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 const orphans = localCy.nodes().filter((n: any) => n.degree(false) === 0)
                 // @ts-ignore
                 localCy._orphansCache = localCy.remove(orphans)
+                // Re-run the layout on the connected graph only, so removed orphans don't stretch it
+                // and the default zoom keeps node labels readable.
+                if (orphans.length > 0) {
+                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                    localCy.layout({ name: 'cose', ...COSE_OPTS, animate: false, fit: false } as any).run()
+                }
+
+                // Animated entrance: the camera glides in while nodes appear most-important-first
+                // (DCs, then high-value targets, admins, busiest nodes), then the edges draw in.
+                try {
+                    localCy.fit(undefined, 60)
+                    if (motionRef.current) {
+                        const z = localCy.zoom()
+                        localCy.zoom({ level: z * 0.7, renderedPosition: { x: localCy.width() / 2, y: localCy.height() / 2 } })
+                        localCy.animate({ fit: { eles: localCy.elements(), padding: 60 } }, { duration: 1000, easing: 'ease-out-cubic' })
+
+                        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                        const rank = (n: any) => (n.data('isDC') ? 0 : n.data('isHvt') ? 1 : n.data('isAdmin') ? 2 : 3)
+                        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                        const ordered = localCy.nodes().sort((a: any, b: any) => rank(a) - rank(b) || b.degree(false) - a.degree(false))
+                        const span = Math.min(900, ordered.length * 16)
+                        const last = Math.max(1, ordered.length - 1)
+                        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                        ordered.forEach((n: any, i: number) => {
+                            n.style('opacity', 0)
+                            n.delay((i / last) * span).animate({ style: { opacity: 1 } },
+                                { duration: 360, easing: 'ease-out-cubic', complete: () => n.removeStyle('opacity') })
+                        })
+                        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                        localCy.edges().forEach((e: any, i: number) => {
+                            e.style('opacity', 0)
+                            e.delay(span * 0.6 + Math.min(600, i * 5)).animate({ style: { opacity: 0.5 } },
+                                { duration: 420, complete: () => e.removeStyle('opacity') })
+                        })
+                    }
+                } catch { /* */ }
+                setCyReady(r => r + 1)
             } catch (err) { console.error('[Graph] init:', err) }
         }).catch(err => console.error('[Graph] import:', err))
 
@@ -363,20 +310,88 @@ export default function GraphPage() {
             try { const el3 = containerRef.current as any; if (el3?._private) delete el3._private } catch { /* */ }
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [session])
+    }, [session, view])
+
+    // Ambient motion loop: flowing dashes on abusable permissions + a slow halo pulse on DCs / high-value targets.
+    useEffect(() => {
+        const cy = cyRef.current
+        if (!cy) return
+        const PULSE_PROPS = 'underlay-opacity underlay-padding'
+        if (!motion) {
+            try {
+                cy.batch(() => {
+                    cy.edges().removeClass('flow flow-hot').removeStyle('line-dash-offset')
+                    cy.nodes().removeStyle(PULSE_PROPS)
+                })
+            } catch { /* */ }
+            return
+        }
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const flowEdges = cy.edges().filter((e: any) => ABUSABLE_EDGES.has(e.data('etype')))
+        if (flowEdges.length <= MAX_FLOWING_EDGES) flowEdges.addClass('flow')
+
+        let raf = 0
+        let last = 0
+        const tick = (ts: number) => {
+            raf = requestAnimationFrame(tick)
+            if (ts - last < FRAME_MS || document.hidden) return
+            last = ts
+            const offset = -((ts / 26) % DASH_PERIOD)   // decreasing offset = dashes travel toward the target
+            const pulse = (Math.sin(ts / 560) + 1) / 2
+            try {
+                cy.batch(() => {
+                    cy.edges('.flow, .flow-hot').style('line-dash-offset', offset)
+                    const targets = cy.nodes('[?isDC], [?isHvt]')
+                    // selected / search-matched nodes keep the theme's own halo
+                    const busy = targets.filter(':selected, .found')
+                    busy.removeStyle(PULSE_PROPS)
+                    targets.difference(busy).style({ 'underlay-opacity': 0.07 + 0.22 * pulse, 'underlay-padding': 5 + 8 * pulse })
+                })
+            } catch { cancelAnimationFrame(raf) }   // graph was destroyed
+        }
+        raf = requestAnimationFrame(tick)
+        return () => {
+            cancelAnimationFrame(raf)
+            try {
+                cy.batch(() => {
+                    cy.edges().removeStyle('line-dash-offset')
+                    cy.nodes().removeStyle(PULSE_PROPS)
+                })
+            } catch { /* graph may already be destroyed */ }
+        }
+    }, [motion, cyReady])
+
+    useEffect(() => {
+        if (view !== '3d') return
+        const deg = new Map<string, number>()
+        for (const e of edges3d) { deg.set(e.source, (deg.get(e.source) ?? 0) + 1); deg.set(e.target, (deg.get(e.target) ?? 0) + 1) }
+        const counts: Record<string, number> = { User: 0, Group: 0, Computer: 0, DC: 0, HVT: 0, Admin: 0 }
+        let connected = 0
+        for (const n of nodes3d) {
+            if (!deg.get(n.id)) continue
+            connected++
+            if (n.type in counts) counts[n.type]++
+            if (n.isDC) counts.DC++
+            if (n.isHvt) counts.HVT++
+            if (n.isAdmin) counts.Admin++
+        }
+        setTypeCounts(counts)
+        setEdgeCount(edges3d.length)
+        setNodeCount(hideOrphans ? connected : nodes3d.length)
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [view, nodes3d, edges3d])
 
     const handleLayout = useCallback((val: string) => {
         setLayout(val)
         if (!cyRef.current) return
         try {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const opts: any = { name: val, animate: true, animationDuration: 600, fit: true, padding: 60 }
+            const anim = motionRef.current
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const opts: any = { name: val, animate: anim, animationDuration: 700, animationEasing: 'ease-in-out-cubic', fit: true, padding: 60 }
             if (val === 'cose') {
-                Object.assign(opts, {
-                    nodeRepulsion: () => 1800000, idealEdgeLength: () => 160,
-                    edgeElasticity: () => 100, gravity: 0.4, randomize: false,
-                    animate: false,
-                })
+                // 'end' runs the simulation off-screen, then animates nodes to their final positions
+                Object.assign(opts, COSE_OPTS, { animate: anim ? 'end' : false })
             } else if (val === 'breadthfirst') {
                 Object.assign(opts, { spacingFactor: 1.8, directed: true, padding: 60 })
             } else if (val === 'concentric') {
@@ -390,154 +405,241 @@ export default function GraphPage() {
 
     const handleSearch = useCallback((q: string) => {
         setSearch(q)
-        if (!cyRef.current || !q.trim()) { cyRef.current?.elements().removeClass('found dimmed'); return }
+        if (view === '3d') {
+            const n = g3Ref.current?.search(q) ?? 0
+            setMatchCount(q.trim() ? n : null)
+            return
+        }
+        if (!cyRef.current || !q.trim()) { cyRef.current?.elements().removeClass('found dimmed'); setMatchCount(null); return }
         const lower = q.toLowerCase()
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const matched = cyRef.current.nodes().filter((n: any) =>
             (n.data('displayLabel') || '').toLowerCase().includes(lower) ||
             (n.data('fullLabel') || '').toLowerCase().includes(lower)
         )
+        setMatchCount(matched.length)
         if (matched.length === 0) return
         cyRef.current.elements().addClass('dimmed').removeClass('found')
         matched.removeClass('dimmed').addClass('found')
         cyRef.current.animate({ fit: { eles: matched, padding: 120 }, duration: 500, easing: 'ease-in-out-cubic' })
-    }, [])
+    }, [view])
+
+    const handleFit = useCallback(() => {
+        if (view === '3d') { g3Ref.current?.fit(); return }
+        if (!cyRef.current) return
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const connected = cyRef.current.nodes().filter((n: any) => n.degree(false) > 0)
+        if (connected.length > 0) cyRef.current.animate({ fit: { eles: connected, padding: 60 }, duration: 500, easing: 'ease-in-out-cubic' })
+        else cyRef.current.fit(undefined, 60)
+    }, [view])
+
+    const handleReset = useCallback(() => {
+        if (view === '3d') { g3Ref.current?.reset(); setSelected3d(null); setSearch(''); setMatchCount(null); return }
+        try {
+            const cy = cyRef.current
+            cy?.elements().removeClass('dimmed highlighted found flow-hot').unselect()
+            setSelectedNode(null); setSearch(''); setMatchCount(null)
+            if (cy && motionRef.current) cy.animate({ fit: { eles: cy.elements(), padding: 60 } }, { duration: 600, easing: 'ease-in-out-cubic' })
+        } catch { /* */ }
+    }, [view])
+
+    const handleZoom = useCallback((factor: number) => {
+        if (view === '3d') { g3Ref.current?.zoom(factor); return }
+        const cy = cyRef.current
+        if (!cy) return
+        cy.animate({ zoom: { level: cy.zoom() * factor, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } } }, { duration: 220, easing: 'ease-out-cubic' })
+    }, [view])
+
+    const handleToggleOrphans = useCallback(() => {
+        if (view === '3d') {
+            const next = !hideOrphans
+            setHideOrphans(next)
+            setNodeCount(next ? nodes3d.filter(n => edges3d.some(e => e.source === n.id || e.target === n.id)).length : nodes3d.length)
+            return
+        }
+        if (!cyRef.current) return
+        const next = !hideOrphans
+        setHideOrphans(next)
+        if (next) {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const orphans = cyRef.current.nodes().filter((n: any) => n.degree(false) === 0)
+            // @ts-ignore
+            if (!cyRef.current._orphansCache) cyRef.current._orphansCache = cyRef.current.collection()
+            // @ts-ignore
+            cyRef.current._orphansCache = cyRef.current._orphansCache.union(cyRef.current.remove(orphans))
+        } else {
+            // @ts-ignore
+            if (cyRef.current._orphansCache) {
+                // @ts-ignore
+                cyRef.current.add(cyRef.current._orphansCache)
+                // @ts-ignore
+                cyRef.current._orphansCache = null
+            }
+        }
+        setNodeCount(cyRef.current.nodes().length)
+    }, [hideOrphans, view, nodes3d, edges3d])
+
+    const hasData = !!session?.graph?.nodes?.length
 
     return (
-        <div className="flex flex-col h-[calc(100vh-3rem)]">
-            {/* Toolbar */}
-            <div className="flex items-center gap-3 mb-3">
+        <div className="flex flex-col lh-fill gap-4">
+            {/* Header */}
+            <header className="flex flex-wrap items-end gap-x-8 gap-y-3 animate-lh-rise">
                 <div>
-                    <h2 className="text-lg font-semibold text-ink">AD Permission Graph</h2>
-                    {nodeCount > 0 && <p className="text-xs text-ink-muted">{nodeCount} nodes · {edgeCount} edges</p>}
+                    <p className="lh-label lh-eyebrow"><Network size={12} className="text-accent" /> Active Directory</p>
+                    <h1 className="lh-page-title">Permission graph</h1>
                 </div>
-                <div className="relative flex-1 max-w-xs">
-                    <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-muted" />
+                {hasData && (
+                    <div className="flex items-end gap-6 pb-0.5">
+                        <Stat label="Nodes" value={nodeCount} />
+                        <Stat label="Edges" value={edgeCount} />
+                        <Stat label="High-value targets" value={typeCounts.HVT ?? 0} color="#FF4D5E" />
+                        <Stat label="Domain controllers" value={typeCounts.DC ?? 0} color="#FF4D5E" />
+                    </div>
+                )}
+            </header>
+
+            {/* Toolbar */}
+            <div className="flex flex-wrap items-center gap-2.5 animate-lh-rise" style={{ animationDelay: '60ms' }}>
+                <div className="relative w-72">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint pointer-events-none" />
                     <input value={search} onChange={e => handleSearch(e.target.value)}
-                        placeholder="Search node…" className="input pl-8 py-1.5 text-xs w-full" />
-                    {search && <button onClick={() => handleSearch('')}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink"><X size={12} /></button>}
+                        aria-label="Search nodes"
+                        placeholder="Search users, groups, computers"
+                        className="w-full h-9 rounded-md bg-bg-card border border-bg-border pl-9 pr-16 text-[13px] text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent-border focus:ring-2 focus:ring-accent/20 transition-colors" />
+                    {matchCount !== null && (
+                        <span className={'absolute right-8 top-1/2 -translate-y-1/2 font-mono text-[11px] ' + (matchCount ? 'text-ok' : 'text-ink-faint')}
+                            style={matchCount ? { color: '#54D98C' } : undefined}>
+                            {matchCount ? `${matchCount} found` : 'none'}
+                        </span>
+                    )}
+                    {search && <button onClick={() => handleSearch('')} aria-label="Clear search"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-ink-faint hover:text-ink"><X size={13} /></button>}
                 </div>
+
+                {/* 3D / 2D switch */}
+                <div role="radiogroup" aria-label="Graph view" className="flex items-center h-9 p-0.5 rounded-md bg-bg-card border border-bg-border">
+                    {([['3d', '3D', Box], ['2d', '2D', Square]] as const).map(([v, label, I]) => {
+                        const active = view === v
+                        return (
+                            <button key={v} role="radio" aria-checked={active}
+                                onClick={() => { setView(v); setSelected3d(null); setSelectedNode(null); setSearch(''); setMatchCount(null) }}
+                                className={'h-full px-3 rounded-[5px] flex items-center gap-1.5 text-[12px] font-semibold transition-all duration-200 ' +
+                                    (active ? 'bg-accent-muted text-accent border border-accent-border' : 'text-ink-muted hover:text-ink border border-transparent')}>
+                                <I size={13} /> {label}
+                            </button>
+                        )
+                    })}
+                </div>
+
+                {/* Layout segmented control */}
+                <div role="radiogroup" aria-label="Graph layout" className="flex items-center h-9 p-0.5 rounded-md bg-bg-card border border-bg-border">
+                    {view === '3d' && LAYOUTS_3D.map(l => {
+                        const active = layout3d === l.value
+                        const I = l.icon
+                        return (
+                            <button key={l.value} role="radio" aria-checked={active} onClick={() => setLayout3d(l.value)}
+                                className={'h-full px-3 rounded-[5px] flex items-center gap-1.5 text-[12px] font-medium transition-all duration-200 ' +
+                                    (active ? 'bg-accent-muted text-accent border border-accent-border' : 'text-ink-muted hover:text-ink border border-transparent')}>
+                                <I size={13} /> {l.label}
+                            </button>
+                        )
+                    })}
+                    {view === '2d' && LAYOUTS.map(l => {
+                        const active = layout === l.value
+                        const I = l.icon
+                        return (
+                            <button key={l.value} role="radio" aria-checked={active} onClick={() => handleLayout(l.value)}
+                                className={'h-full px-3 rounded-[5px] flex items-center gap-1.5 text-[12px] font-medium transition-all duration-200 ' +
+                                    (active ? 'bg-accent-muted text-accent border border-accent-border' : 'text-ink-muted hover:text-ink border border-transparent')}>
+                                <I size={13} /> {l.label}
+                            </button>
+                        )
+                    })}
+                </div>
+
                 <div className="ml-auto flex items-center gap-2">
-                    <select value={layout} onChange={e => handleLayout(e.target.value)}
-                        className="input py-1 text-xs appearance-none w-40">
-                        {LAYOUTS.map(l => <option key={l.value} value={l.value}>{l.label}</option>)}
-                    </select>
-                    <button onClick={() => {
-                        if (!cyRef.current) return
-                        const connected = cyRef.current.nodes().filter((n: any) => n.degree(false) > 0)
-                        if (connected.length > 0) cyRef.current.animate({ fit: { eles: connected, padding: 60 }, duration: 500 })
-                        else cyRef.current.fit(undefined, 60)
-                    }} className="btn-ghost py-1 gap-1.5"><Maximize2 size={12} /> Fit</button>
-                    <button onClick={() => {
-                        try { cyRef.current?.elements().removeClass('dimmed highlighted found').unselect(); setSelectedNode(null); setSearch('') } catch { }
-                    }} className="btn-ghost py-1 gap-1.5"><RotateCcw size={12} /> Reset</button>
-                    <button onClick={() => {
-                        if (!cyRef.current) return
-                        const next = !hideOrphans
-                        setHideOrphans(next)
-                        if (next) {
-                            const orphans = cyRef.current.nodes().filter((n: any) => n.degree(false) === 0)
-                            // @ts-ignore
-                            if (!cyRef.current._orphansCache) cyRef.current._orphansCache = cyRef.current.collection()
-                            // @ts-ignore
-                            cyRef.current._orphansCache = cyRef.current._orphansCache.union(cyRef.current.remove(orphans))
-                        } else {
-                            // @ts-ignore
-                            if (cyRef.current._orphansCache) {
-                                // @ts-ignore
-                                cyRef.current.add(cyRef.current._orphansCache)
-                                // @ts-ignore
-                                cyRef.current._orphansCache = null
-                            }
-                        }
-                    }} className="btn-ghost py-1 gap-1.5">
-                        {hideOrphans ? <Eye size={12} /> : <EyeOff size={12} />}
-                        {hideOrphans ? 'Show All' : 'Hide Orphans'}
+                    <button onClick={() => setMotion(m => !m)} aria-pressed={motion}
+                        title={motion ? 'Pause graph animations' : 'Play graph animations'}
+                        className={'h-9 px-3 rounded-md border text-[12px] font-medium transition-colors flex items-center gap-1.5 ' +
+                            (motion ? 'bg-accent-muted text-accent border-accent-border' : 'bg-bg-card border-bg-border text-ink-subtle hover:text-ink hover:border-accent-border hover:bg-bg-raised')}>
+                        <Sparkles size={13} /> {motion ? 'Motion on' : 'Motion off'}
                     </button>
+                    {[
+                        { label: 'Fit', icon: Maximize2, onClick: handleFit },
+                        { label: 'Reset', icon: RotateCcw, onClick: handleReset },
+                        { label: hideOrphans ? 'Show all' : 'Hide orphans', icon: hideOrphans ? Eye : EyeOff, onClick: handleToggleOrphans },
+                    ].map(b => (
+                        <button key={b.label} onClick={b.onClick}
+                            className="h-9 px-3 rounded-md bg-bg-card border border-bg-border text-[12px] font-medium text-ink-subtle hover:text-ink hover:border-accent-border hover:bg-bg-raised transition-colors flex items-center gap-1.5">
+                            <b.icon size={13} /> {b.label}
+                        </button>
+                    ))}
                 </div>
             </div>
 
-            {/* Canvas + panels */}
-            <div className="flex gap-3 flex-1 min-h-0">
-                <div className="flex-1 rounded-lg border border-[#151a2a] overflow-hidden relative"
-                    style={{ background: PAL.bg }}>
-                    {!session?.graph?.nodes?.length && (
-                        <div className="absolute inset-0 flex items-center justify-center text-ink-muted text-sm z-10 pointer-events-none">No graph data</div>
+            {/* Canvas + side panels */}
+            <div className="flex flex-col lg:flex-row gap-4 flex-1 min-h-0">
+                <div className="flex-1 min-h-[60vh] lg:min-h-0 rounded-xl border border-bg-border overflow-hidden relative shadow-panel animate-lh-fade"
+                    style={GRAPH_CANVAS_STYLE}>
+                    {!hasData && (
+                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 z-10 pointer-events-none">
+                            <Network size={28} className="text-ink-faint" />
+                            <p className="text-sm text-ink-muted">No graph data yet</p>
+                            <p className="text-[12px] text-ink-faint">Run a collection to map users, groups and computers.</p>
+                        </div>
                     )}
-                    <div ref={containerRef} className="w-full h-full" />
-                </div>
+                    {view === '3d'
+                        ? hasData && (
+                            <div className="absolute inset-0">
+                                <Graph3D ref={g3Ref} nodes={nodes3d} edges={edges3d} layout={layout3d}
+                                    motion={motion} hideOrphans={hideOrphans} onSelect={setSelected3d} />
+                            </div>
+                        )
+                        : <div ref={containerRef} className="w-full h-full" />}
 
-                <aside className="w-52 flex-shrink-0 card overflow-y-auto flex flex-col text-xs">
-                    {/* Node details (when selected) */}
-                    {selectedNode && (
+                    {hasData && (
                         <>
-                            <div className="flex items-start justify-between mb-1">
-                                <div className="flex items-center gap-2">
-                                    {(() => {
-                                        const Ic: Record<string, React.ElementType> = { User: User, Group: Users, Computer: Monitor }
-                                        const Icon = Ic[selectedNode.type] ?? Shield
-                                        const tc: Record<string, string> = { User: 'text-red-400', Group: 'text-amber-400', Computer: 'text-cyan-400' }
-                                        return <Icon size={16} className={tc[selectedNode.type] ?? 'text-ink-muted'} />
-                                    })()}
-                                    <span className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted">{selectedNode.type}</span>
+                            <div className="absolute top-3 left-3 flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-bg-base/80 border border-bg-border backdrop-blur-sm pointer-events-none">
+                                <LiveDot color="#54D98C" size={6} />
+                                <span className="font-mono text-[11px] text-ink-muted">
+                                    {view === '3d' ? `3D ${LAYOUTS_3D.find(l => l.value === layout3d)?.label.toLowerCase()}` : `${LAYOUTS.find(l => l.value === layout)?.label} layout`} · {nodeCount.toLocaleString()} nodes
+                                </span>
+                            </div>
+                            {motion && view === '2d' && (
+                                <div className="absolute bottom-3 right-3 max-w-[260px] flex items-start gap-2 px-2.5 py-1.5 rounded-md bg-bg-base/80 border border-bg-border backdrop-blur-sm pointer-events-none animate-lh-fade">
+                                    <span className="mt-[7px] w-5 flex-shrink-0 border-t-2 border-dashed" style={{ borderColor: '#FF8A3D' }} />
+                                    <span className="text-[11px] text-ink-muted leading-snug">
+                                        Moving dashes are permissions an attacker can abuse, flowing toward the target. Pulsing nodes are DCs and high-value targets.
+                                    </span>
                                 </div>
-                                <button onClick={() => {
-                                    setSelectedNode(null); cyRef.current?.elements().removeClass('dimmed highlighted').unselect()
-                                }} className="text-ink-muted hover:text-ink transition-colors"><X size={14} /></button>
+                            )}
+                            <div className="absolute bottom-3 left-3 flex flex-col rounded-md bg-bg-base/80 border border-bg-border backdrop-blur-sm overflow-hidden">
+                                <button onClick={() => handleZoom(1.25)} aria-label="Zoom in" className="p-2 text-ink-muted hover:text-ink hover:bg-bg-raised transition-colors"><Plus size={14} /></button>
+                                <div className="h-px bg-bg-border" />
+                                <button onClick={() => handleZoom(0.8)} aria-label="Zoom out" className="p-2 text-ink-muted hover:text-ink hover:bg-bg-raised transition-colors"><Minus size={14} /></button>
                             </div>
-                            <p className="font-mono text-sm font-bold text-ink break-all leading-snug mb-2">{selectedNode.label}</p>
-                            <div className="flex flex-wrap gap-1.5 mb-2">
-                                {selectedNode.isDC && <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-400 border border-amber-500/30">DC</span>}
-                                {selectedNode.isHvt && <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-500/15 text-red-400 border border-red-500/30">HVT</span>}
-                                {selectedNode.isAdmin && <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-orange-500/15 text-orange-400 border border-orange-500/30">ADMIN</span>}
-                            </div>
-                            <dl className="space-y-1.5 mb-3">
-                                {([['Connections', selectedNode.degree], ['Inbound', selectedNode.inbound], ['Outbound', selectedNode.outbound]] as const).map(([k, v]) => (
-                                    <div key={k} className="flex justify-between">
-                                        <dt className="text-ink-muted">{k}</dt>
-                                        <dd className="font-mono font-bold text-ink">{v}</dd>
-                                    </div>
-                                ))}
-                            </dl>
-                            <div className="sep mb-3" />
                         </>
                     )}
+                </div>
 
-                    {/* Legend (always visible) */}
-                    <p className="text-[10px] font-bold uppercase tracking-widest text-ink-muted mb-2">Node Types</p>
-                    {[
-                        { color: PAL.user, label: 'User', sym: '●' },
-                        { color: PAL.group, label: 'Group', sym: '■' },
-                        { color: PAL.computer, label: 'Computer', sym: '◆' },
-                        { color: PAL.hvt, label: 'High‑Value Target', sym: '●' },
-                        { color: PAL.dc, label: 'DC', sym: '★' },
-                    ].map(({ color, label, sym }) => (
-                        <div key={label} className="flex items-center gap-2.5 mb-1.5">
-                            <span className="text-sm font-bold w-4 text-center flex-shrink-0" style={{ color }}>{sym}</span>
-                            <span className="text-ink-subtle">{label}</span>
-                        </div>
-                    ))}
-
-                    <p className="text-[10px] font-bold uppercase tracking-widest text-ink-muted mt-4 mb-2">Edge Types</p>
-                    {[
-                        { color: PAL.edge.MemberOf, label: 'MemberOf' },
-                        { color: PAL.edge.AdminTo, label: 'AdminTo' },
-                        { color: PAL.edge.GenericAll, label: 'GenericAll' },
-                        { color: PAL.edge.GenericWrite, label: 'GenericWrite' },
-                        { color: PAL.edge.WriteDACL, label: 'WriteDACL' },
-                        { color: PAL.edge.WriteOwner, label: 'WriteOwner' },
-                    ].map(({ color, label }) => (
-                        <div key={label} className="flex items-center gap-2.5 mb-1.5">
-                            <span className="w-5 h-[2px] flex-shrink-0 rounded-full inline-block" style={{ background: color }} />
-                            <span className="text-ink-muted">{label}</span>
-                        </div>
-                    ))}
-
-                    {!selectedNode && (
-                        <div className="mt-4 pt-3 border-t border-bg-border text-[10px] text-ink-muted/50 leading-relaxed">
-                            Click a node to highlight its connections and see details.
-                        </div>
+                <aside className={'w-full ' + (view === '3d' ? 'lg:w-80' : 'lg:w-72') + ' flex-shrink-0 lg:overflow-y-auto flex flex-col gap-4 pr-0.5'}>
+                    {view === '3d' ? (
+                        selectedNode3d
+                            ? <ObjectInspector key={selectedNode3d.id} node={selectedNode3d} nodes={nodeMap3d} edges={edges3d}
+                                pathCount={selectedPathCount}
+                                onFocus={id => g3Ref.current?.focus(id)}
+                                onClose={() => { setSelected3d(null); g3Ref.current?.fit() }} />
+                            : <Graph3DHint />
+                    ) : (
+                        <>
+                            {selectedNode
+                                ? <NodeDetailsCard info={selectedNode} onClose={() => {
+                                    setSelectedNode(null); cyRef.current?.elements().removeClass('dimmed highlighted flow-hot').unselect()
+                                }} />
+                                : <GraphHintCard />}
+                            <GraphLegendCard counts={typeCounts} />
+                        </>
                     )}
                 </aside>
             </div>

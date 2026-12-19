@@ -1,8 +1,8 @@
 'use client'
 
-/* Leaping jaguar silhouette icon — brand mark for LurkHound
+/* Leaping jaguar silhouette icon — brand mark for LurkHound (Crimson Ops)
    Matches the classic Jaguar car-brand style: sleek cat in a full-stretch leap */
-export default function PantherIcon({ size = 18, className = '' }: { size?: number; className?: string }) {
+export default function PantherIcon({ size = 18, className = '', eyeColor = '#070709', title }: { size?: number; className?: string; eyeColor?: string; title?: string }) {
     return (
         <svg
             width={size}
@@ -11,7 +11,11 @@ export default function PantherIcon({ size = 18, className = '' }: { size?: numb
             fill="currentColor"
             className={className}
             xmlns="http://www.w3.org/2000/svg"
+            role={title ? 'img' : undefined}
+            aria-hidden={title ? undefined : true}
+            shapeRendering="geometricPrecision"
         >
+            {title && <title>{title}</title>}
             {/* Leaping jaguar — full body, stretched mid-pounce facing right */}
             <path d="
                 M2 18.5
@@ -61,7 +65,7 @@ export default function PantherIcon({ size = 18, className = '' }: { size?: numb
                 C26 18.5, 25.5 17, 25 16
             " opacity="0.85" />
             {/* Eye dot */}
-            <circle cx="9.5" cy="8.2" r="0.6" fill="#0c0e12" />
+            <circle cx="9.5" cy="8.2" r="0.65" fill={eyeColor} />
         </svg>
     )
 }

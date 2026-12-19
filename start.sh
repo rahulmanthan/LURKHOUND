@@ -34,17 +34,19 @@ mkdir -p data
 if [ ! -f .env ]; then
     echo "📝 Creating default .env..."
     cat > .env << 'EOF'
-API_PORT=8000
+API_PORT=9000
 LOG_LEVEL=info
 SESSION_TTL_MINUTES=30
-CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000
-LDAP_TLS_VERIFY=false
+CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://localhost:9000,http://127.0.0.1:9000
+API_HOST=127.0.0.1
+LDAP_TLS_VERIFY=true
+# For a lab DC with a private CA: LDAP_CA_FILE=/path/to/domain-ca.pem
 EOF
 fi
 
 echo ""
 echo "🚀 Starting LURKHOUND..."
-echo "   Backend:  http://localhost:8000"
+echo "   Backend:  http://localhost:9000"
 echo "   Frontend: http://localhost:3000"
 echo ""
 

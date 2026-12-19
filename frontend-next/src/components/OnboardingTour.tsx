@@ -1,6 +1,6 @@
 'use client'
 import { useState, useEffect, useCallback, ReactNode } from 'react'
-import { Info, X, Shield, GitFork, AlertTriangle, Crosshair } from 'lucide-react'
+import { X, Shield, GitFork, AlertTriangle, Crosshair, ArrowLeft, ArrowRight } from 'lucide-react'
 import PantherIcon from '@/components/PantherIcon'
 
 const STEPS = [
@@ -53,57 +53,98 @@ export function OnboardingTour({ children }: { children: ReactNode }) {
         }
     }, [step])
 
+    const back = useCallback(() => {
+        setStep(s => Math.max(0, s - 1))
+    }, [])
+
     const skip = useCallback(() => {
         localStorage.setItem('lurkhound_onboarded', '1')
         setDismissed(true)
         setStep(-1)
     }, [])
 
+    useEffect(() => {
+        if (dismissed || step < 0) return
+        const h = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') skip()
+            else if (e.key === 'ArrowRight') next()
+            else if (e.key === 'ArrowLeft') back()
+        }
+        window.addEventListener('keydown', h)
+        return () => window.removeEventListener('keydown', h)
+    }, [dismissed, step, next, back, skip])
+
     if (dismissed || step < 0) return <>{children}</>
 
     const current = STEPS[step]
     const Icon = current.icon
+    const last = step >= STEPS.length - 1
 
     return (
         <>
             {children}
             {/* Overlay */}
-            <div className="fixed inset-0 z-[9998] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-                <div className="bg-bg-card border border-bg-border rounded-xl shadow-2xl max-w-md w-full p-6 relative">
-                    <button onClick={skip}
-                        className="absolute top-3 right-3 text-ink-muted hover:text-ink transition-colors">
-                        <X size={16} />
-                    </button>
+            <div className="fixed inset-0 z-[9998] flex items-center justify-center bg-black/65 p-4 backdrop-blur-md animate-lh-fade">
+                {/* Soft spotlight behind the card */}
+                <div aria-hidden="true" className="pointer-events-none absolute left-1/2 top-1/2 h-[520px] w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-full"
+                    style={{ background: 'radial-gradient(closest-side, rgba(255,77,94,0.14), transparent)' }} />
 
-                    <div className="flex flex-col items-center text-center gap-4">
-                        <div className="w-14 h-14 rounded-full bg-accent/10 border border-accent/30 flex items-center justify-center">
-                            <Icon size={24} className="text-accent" />
-                        </div>
-                        <div>
-                            <h3 className="text-lg font-semibold text-ink mb-1">{current.title}</h3>
-                            <p className="text-sm text-ink-muted leading-relaxed">{current.desc}</p>
-                        </div>
+                <div role="dialog" aria-modal="true" aria-label={current.title}
+                    className="relative w-full max-w-[440px] overflow-hidden rounded-xl border border-bg-border bg-bg-card shadow-panel animate-lh-rise">
+                    {/* Progress bar */}
+                    <div className="h-0.5 w-full bg-bg-raised">
+                        <div className="h-full bg-accent transition-all duration-500 ease-out"
+                            style={{ width: `${((step + 1) / STEPS.length) * 100}%`, boxShadow: '0 0 10px rgba(255,77,94,0.6)' }} />
+                    </div>
 
-                        {/* Progress dots */}
-                        <div className="flex gap-1.5">
+                    <div className="flex items-center justify-between px-6 pt-5">
+                        <span className="text-xs font-medium text-ink-faint">
+                            Step <span className="lh-num text-ink-subtle">{step + 1}</span> of <span className="lh-num">{STEPS.length}</span>
+                        </span>
+                        <button onClick={skip} aria-label="Close tour"
+                            className="rounded-md p-1 text-ink-faint transition-colors hover:bg-bg-raised hover:text-ink">
+                            <X size={16} />
+                        </button>
+                    </div>
+
+                    <div key={step} className="px-6 pb-6 pt-4 animate-lh-rise">
+                        <div className="relative mb-5 flex h-14 w-14 items-center justify-center rounded-xl border border-accent-border bg-accent-muted text-accent shadow-glow">
+                            <Icon size={26} className="text-accent" />
+                        </div>
+                        <h3 className="font-display text-xl font-semibold text-ink">{current.title}</h3>
+                        <p className="mt-2 text-sm leading-relaxed text-ink-muted">{current.desc}</p>
+                    </div>
+
+                    <div className="flex items-center justify-between border-t border-bg-line px-6 py-4">
+                        {/* Step dots */}
+                        <div className="flex items-center gap-1.5" aria-hidden="true">
                             {STEPS.map((_, i) => (
-                                <div key={i}
-                                    className="w-2 h-2 rounded-full transition-all duration-300"
+                                <span key={i}
+                                    className="h-1.5 rounded-full transition-all duration-300"
                                     style={{
-                                        background: i === step ? '#ef4444' : i < step ? 'rgba(239,68,68,0.4)' : 'rgba(255,255,255,0.1)',
-                                        transform: i === step ? 'scale(1.3)' : 'scale(1)',
+                                        width: i === step ? 20 : 6,
+                                        background: i === step ? '#FF4D5E' : i < step ? 'rgba(255,77,94,0.45)' : '#1D1D24',
                                     }} />
                             ))}
                         </div>
 
-                        <div className="flex gap-3 w-full">
-                            <button onClick={skip}
-                                className="btn-ghost flex-1 text-xs">
-                                Skip Tour
-                            </button>
+                        <div className="flex items-center gap-2">
+                            {step === 0 ? (
+                                <button onClick={skip}
+                                    className="h-9 rounded-md px-3 text-[13px] font-medium text-ink-muted transition-colors hover:bg-bg-raised hover:text-ink">
+                                    Skip tour
+                                </button>
+                            ) : (
+                                <button onClick={back}
+                                    className="inline-flex h-9 items-center gap-1.5 rounded-md border border-bg-border px-3 text-[13px] font-medium text-ink-subtle transition-colors hover:border-[#2A2A33] hover:text-ink">
+                                    <ArrowLeft size={14} />
+                                    Back
+                                </button>
+                            )}
                             <button onClick={next}
-                                className="btn-primary flex-1 text-xs">
-                                {step >= STEPS.length - 1 ? 'Get Started' : 'Next'}
+                                className="inline-flex h-9 items-center gap-1.5 rounded-md bg-accent px-4 text-[13px] font-semibold text-white shadow-glow transition-all duration-200 hover:brightness-110">
+                                {last ? 'Get started' : 'Next'}
+                                {!last && <ArrowRight size={14} />}
                             </button>
                         </div>
                     </div>

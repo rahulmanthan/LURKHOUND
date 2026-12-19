@@ -1,263 +1,64 @@
 'use client'
-import { useState, useMemo, useEffect, useRef, useCallback } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import { useSession } from '@/context/SessionContext'
-import { AttackPath, PathEdge } from '@/lib/api'
-import { Filter, ChevronRight } from 'lucide-react'
+import { AttackPath, AttackerProfile, getProfiles, getRankedPaths } from '@/lib/api'
+import { ChevronDown, ArrowRight, Route, Crosshair, ExternalLink, AlertTriangle, Layers } from 'lucide-react'
 import clsx from 'clsx'
+import PathWalkthrough from '@/components/PathWalkthrough'
+import type { Lookups } from '@/components/attack-replay/model'
+import { AnimatedNumber, SeverityBadge, SEVERITY } from '@/components/ui/motion'
+import {
+    A04Styles, Segmented, TechniqueTag, MitreChip, nodeStyle,
+    CRIMSON, ORANGE, AMBER,
+} from '@/components/attack-paths/kit'
 
-// Path type → label & color
+// Path type → label & color (Crimson Ops severity hues)
 const PATH_META: Record<string, { label: string; color: string }> = {
-    dcsync_risk: { label: 'DCSync / Golden Ticket', color: '#ef4444' },
-    admin_to_dc: { label: 'Admin to DC', color: '#ef4444' },
-    admin_to_workstation: { label: 'Lateral Movement', color: '#f97316' },
-    kerberoast_escalation: { label: 'Kerberoasting', color: '#eab308' },
-    generic_all_abuse: { label: 'GenericAll Abuse', color: '#ef4444' },
-    write_dacl_abuse: { label: 'WriteDACL Abuse', color: '#f97316' },
-    write_owner_abuse: { label: 'WriteOwner Abuse', color: '#f97316' },
-    generic_write_abuse: { label: 'GenericWrite Abuse', color: '#eab308' },
-    nested_group_da_escalation: { label: 'Nested Group to DA', color: '#ffb95f' },
-    user_to_domain_admin: { label: 'Privilege Escalation', color: '#ef4444' },
-    unconstrained_delegation: { label: 'Unconstrained Delegation', color: '#eab308' },
-    stale_privileged_credential: { label: 'Stale Credentials', color: '#f97316' },
+    dcsync_risk: { label: 'DCSync / Golden Ticket', color: CRIMSON },
+    admin_to_dc: { label: 'Admin to DC', color: CRIMSON },
+    admin_to_workstation: { label: 'Lateral Movement', color: ORANGE },
+    kerberoast_escalation: { label: 'Kerberoasting', color: AMBER },
+    generic_all_abuse: { label: 'GenericAll Abuse', color: CRIMSON },
+    write_dacl_abuse: { label: 'WriteDACL Abuse', color: ORANGE },
+    write_owner_abuse: { label: 'WriteOwner Abuse', color: ORANGE },
+    generic_write_abuse: { label: 'GenericWrite Abuse', color: AMBER },
+    nested_group_da_escalation: { label: 'Nested Group to DA', color: ORANGE },
+    user_to_domain_admin: { label: 'Privilege Escalation', color: CRIMSON },
+    unconstrained_delegation: { label: 'Unconstrained Delegation', color: AMBER },
+    stale_privileged_credential: { label: 'Stale Credentials', color: ORANGE },
+    constrained_delegation: { label: 'Constrained Delegation', color: AMBER },
+    rbcd_abuse: { label: 'RBCD', color: ORANGE },
+    gpo_abuse: { label: 'GPO Abuse', color: CRIMSON },
+    adcs_esc1: { label: 'AD CS ESC1', color: CRIMSON },
+    adcs_esc2: { label: 'AD CS ESC2', color: ORANGE },
+    adcs_esc3: { label: 'AD CS ESC3', color: ORANGE },
+    adcs_esc4: { label: 'AD CS ESC4', color: CRIMSON },
+    adcs_esc5: { label: 'AD CS ESC5', color: CRIMSON },
+    adcs_esc6: { label: 'AD CS ESC6', color: CRIMSON },
+    adcs_esc7: { label: 'AD CS ESC7', color: CRIMSON },
+    adcs_esc8: { label: 'AD CS ESC8', color: ORANGE },
 }
 
-const NODE_STYLES: Record<string, { bg: string; border: string; shape: string }> = {
-    User: { bg: '#2a1a1a', border: '#ef4444', shape: 'ellipse' },
-    Group: { bg: '#2a2215', border: '#ffb95f', shape: 'round-rectangle' },
-    Computer: { bg: '#0f2a26', border: '#2dd4bf', shape: 'diamond' },
-    Unknown: { bg: '#1a1c20', border: '#86948a', shape: 'ellipse' },
-}
+/** Shown until /api/profiles answers (and kept if it never does). */
+const FALLBACK_PROFILES: AttackerProfile[] = [
+    { id: 'balanced', label: 'Balanced', description: 'Default ranking from the scan: severity first, then exploit cost.' },
+    { id: 'stealthy', label: 'Stealthy', description: 'Prefers quiet paths that generate few log events, even over louder critical ones.' },
+    { id: 'smash_and_grab', label: 'Smash and grab', description: 'Prefers the fastest, easiest route in and ignores how much noise it makes.' },
+    { id: 'opportunistic', label: 'Opportunistic', description: 'Prefers short paths that start from ordinary, low-privilege accounts.' },
+]
 
-const EDGE_PALETTE: Record<string, string> = {
-    AdminTo: '#ef4444', GenericAll: '#ef4444', WriteDACL: '#eab308',
-    WriteOwner: '#f97316', GenericWrite: '#f97316', MemberOf: '#ef4444',
-    ForceChangePassword: '#ef4444', StaleCredential: '#86948a',
-    default: '#3c4a42',
-}
-
-function SevBadge({ sev }: { sev: string }) {
-    const cls: Record<string, string> = {
-        Critical: 'badge-critical', High: 'badge-high',
-        Medium: 'badge-medium', Low: 'badge-low',
-    }
-    return <span className={cls[sev] ?? 'badge-low'}>{sev}</span>
-}
+const sevColor = (sev: string) => SEVERITY[(sev || '').toLowerCase() as keyof typeof SEVERITY]?.color ?? '#8B8B97'
+const easeHue = (e?: string) => (e === 'Easy' ? CRIMSON : e === 'Moderate' ? AMBER : e ? '#54D98C' : '#8B8B97')
 
 function PathTypeBadge({ pathType }: { pathType: string }) {
     const m = PATH_META[pathType]
     if (!m) return null
-    return (
-        <span
-            className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold border"
-            style={{ color: m.color, background: `${m.color}18`, borderColor: `${m.color}40` }}
-        >
-            {m.label}
-        </span>
-    )
-}
-
-/* ── Interactive Cytoscape path graph ────────────────────────── */
-function PathGraph({ edges }: { edges: PathEdge[] }) {
-    const containerRef = useRef<HTMLDivElement>(null)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const cyRef = useRef<any>(null)
-
-    useEffect(() => {
-        if (!edges?.length || !containerRef.current) return
-
-        let cancelled = false
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        let localCy: any = null
-
-        if (cyRef.current) { try { cyRef.current.destroy() } catch { /* */ } cyRef.current = null }
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        try { const el = containerRef.current as any; if (el._private) delete el._private } catch { /* */ }
-
-        import('cytoscape').then(({ default: Cytoscape }) => {
-            if (cancelled || !containerRef.current) return
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            try { const el2 = containerRef.current as any; if (el2._private) delete el2._private } catch { /* */ }
-
-            // Build unique nodes from edges
-            const nodeMap = new Map<string, string>()
-            edges.forEach(e => {
-                if (!nodeMap.has(e.from)) nodeMap.set(e.from, e.from_type || 'Unknown')
-                if (!nodeMap.has(e.to)) nodeMap.set(e.to, e.to_type || 'Unknown')
-            })
-
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const elements: any[] = []
-            nodeMap.forEach((type, id) => {
-                const s = NODE_STYLES[type] || NODE_STYLES.Unknown
-                elements.push({
-                    data: {
-                        id, label: id, type,
-                        _bg: s.bg, _border: s.border, _shape: s.shape,
-                    }
-                })
-            })
-            edges.forEach((e, i) => {
-                elements.push({
-                    data: {
-                        id: `pe${i}`, source: e.from, target: e.to,
-                        label: e.type,
-                        _color: EDGE_PALETTE[e.type] || EDGE_PALETTE.default,
-                    }
-                })
-            })
-
-            try {
-                localCy = Cytoscape({
-                    container: containerRef.current,
-                    elements,
-                    style: [
-                        {
-                            selector: 'node',
-                            style: {
-                                'background-color': 'data(_bg)',
-                                'border-color': 'data(_border)',
-                                'border-width': 2,
-                                label: 'data(label)',
-                                color: 'data(_border)',
-                                'text-valign': 'bottom',
-                                'text-halign': 'center',
-                                'font-size': '12px',
-                                'font-family': '"JetBrains Mono", monospace',
-                                'font-weight': '600',
-                                'text-margin-y': 8,
-                                'text-wrap': 'ellipsis',
-                                'text-max-width': '120px',
-                                width: 54, height: 54,
-                                shape: 'data(_shape)',
-                                'background-opacity': 1,
-                            } as any,
-                        },
-                        {
-                            selector: 'edge',
-                            style: {
-                                'curve-style': 'bezier',
-                                'target-arrow-shape': 'triangle',
-                                'line-color': 'data(_color)',
-                                'target-arrow-color': 'data(_color)',
-                                width: 2,
-                                label: 'data(label)',
-                                'font-size': '10px',
-                                'font-family': '"JetBrains Mono", monospace',
-                                color: '#94a3b8',
-                                'text-background-color': '#0b0e17',
-                                'text-background-opacity': 0.9,
-                                'text-background-padding': '3px',
-                                opacity: 0.85,
-                            },
-                        },
-                    ],
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                    layout: {
-                        name: 'breadthfirst',
-                        directed: true,
-                        padding: 30,
-                        spacingFactor: 2.0,
-                        avoidOverlap: true,
-                        animate: false,
-                    } as any,
-                    userZoomingEnabled: true,
-                    userPanningEnabled: true,
-                    boxSelectionEnabled: false,
-                    minZoom: 0.3,
-                    maxZoom: 5,
-                })
-
-                // Delay fit so the flex container has resolved h-full
-                requestAnimationFrame(() => {
-                    setTimeout(() => {
-                        if (localCy && !cancelled) {
-                            localCy.resize()
-                            localCy.fit(undefined, 40)
-                            // Animate nodes in after fit
-                            localCy.nodes().forEach((n: any, i: number) => {
-                                n.style({ opacity: 0 })
-                                setTimeout(() => n.animate({ style: { opacity: 1 } }, { duration: 200 }), i * 100)
-                            })
-                        }
-                    }, 100)
-                })
-
-                cyRef.current = localCy
-            } catch (err) { console.error('[PathGraph] init:', err) }
-        }).catch(err => console.error('[PathGraph] import:', err))
-
-        return () => {
-            cancelled = true
-            if (localCy) { try { localCy.destroy() } catch { /* */ } }
-            cyRef.current = null
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            try { const el3 = containerRef.current as any; if (el3?._private) delete el3._private } catch { /* */ }
-        }
-    }, [edges])
-
-    return (
-        <div
-            ref={containerRef}
-            className="w-full h-full rounded-lg border border-[#151a2a]"
-            style={{ minHeight: 260, background: '#0b0e17' }}
-        />
-    )
-}
-
-/* ── Kill chain (CSS fallback) ───────────────────────────────── */
-function KillChain({ edges }: { edges: PathEdge[] }) {
-    if (!edges.length) return null
-    const NODE_COLORS: Record<string, string> = {
-        User: '#4f9cf9', Group: '#a855f7', Computer: '#2dd4bf', Unknown: '#64748b',
-    }
-
-    // Build ordered chain: [source] → edge → [target] → edge → [target] ...
-    const sourceType = edges[0]?.from_type ?? 'Unknown'
-    const sourceColor = NODE_COLORS[sourceType] ?? '#64748b'
-
-    return (
-        <div className="kc-chain">
-            {/* Source node */}
-            <div className="kc-node" style={{ borderColor: sourceColor, color: sourceColor }}>
-                <span className="kc-node-type">{sourceType}</span>
-                <span className="kc-node-name">{edges[0].from}</span>
-            </div>
-
-            {edges.map((e, i) => {
-                const ec = EDGE_PALETTE[e.type] ?? '#64748b'
-                const nc = NODE_COLORS[e.to_type] ?? '#64748b'
-                return (
-                    <div key={i} className="kc-step">
-                        {/* Arrow connector */}
-                        <div className="kc-connector">
-                            <div className="kc-connector-line" style={{ background: ec }} />
-                            <svg width="8" height="12" viewBox="0 0 8 12" className="kc-connector-arrow" style={{ fill: ec }}>
-                                <path d="M0 0 L8 6 L0 12 Z" />
-                            </svg>
-                        </div>
-                        <span className="kc-edge-label" style={{ color: ec }}>{e.type}</span>
-                        <div className="kc-connector">
-                            <div className="kc-connector-line" style={{ background: ec }} />
-                            <svg width="8" height="12" viewBox="0 0 8 12" className="kc-connector-arrow" style={{ fill: ec }}>
-                                <path d="M0 0 L8 6 L0 12 Z" />
-                            </svg>
-                        </div>
-
-                        {/* Target node */}
-                        <div className="kc-node" style={{ borderColor: nc, color: nc }}>
-                            <span className="kc-node-type">{e.to_type}</span>
-                            <span className="kc-node-name">{e.to}</span>
-                        </div>
-                    </div>
-                )
-            })}
-        </div>
-    )
+    return <TechniqueTag label={m.label} color={m.color} />
 }
 
 /* ── Main page ───────────────────────────────────────────────── */
 const ALL_TYPES = [
-    { value: 'ALL', label: 'All Types' },
+    { value: 'ALL', label: 'All techniques' },
     ...Object.entries(PATH_META).map(([v, m]) => ({ value: v, label: m.label })),
 ]
 const SEVERITIES = ['ALL', 'Critical', 'High', 'Medium', 'Low']
@@ -267,172 +68,302 @@ export default function PathsPage() {
     const [sevFilter, setSevFilter] = useState('ALL')
     const [typeFilter, setTypeFilter] = useState('ALL')
     const [selected, setSelected] = useState<AttackPath | null>(null)
+    const [profiles, setProfiles] = useState<AttackerProfile[]>(FALLBACK_PROFILES)
+    const [profile, setProfile] = useState('balanced')
+    const [ranked, setRanked] = useState<AttackPath[] | null>(null)
+    const [profileError, setProfileError] = useState<string | null>(null)
 
-    const paths = session?.attack_paths ?? []
+    useEffect(() => {
+        let cancelled = false
+        getProfiles()
+            .then(d => { if (!cancelled && d.profiles?.length) setProfiles(d.profiles) })
+            .catch(() => { /* keep the fallback list */ })
+        return () => { cancelled = true }
+    }, [])
+
+    useEffect(() => {
+        let cancelled = false
+        setProfileError(null)
+        if (profile === 'balanced') { setRanked(null); return }
+        getRankedPaths(profile)
+            .then(d => { if (!cancelled) setRanked(d.attack_paths) })
+            .catch(e => {
+                if (!cancelled) {
+                    setRanked(null)
+                    setProfileError(e instanceof Error ? e.message : 'Profile ranking failed')
+                }
+            })
+        return () => { cancelled = true }
+    }, [profile])
+
+    const basePaths = useMemo(() => session?.attack_paths ?? [], [session])
+    const paths = ranked ?? basePaths
+    // Walkthrough API addresses a path by its position in the ORIGINAL scan list,
+    // not the filtered or profile-ranked one — match re-ranked paths back by chain.
+    const selectedIndex = useMemo(() => {
+        if (!selected) return -1
+        const direct = basePaths.indexOf(selected)
+        if (direct >= 0) return direct
+        return basePaths.findIndex(p => p.chain === selected.chain)
+    }, [selected, basePaths])
 
     const filtered = useMemo(() => paths.filter(p =>
         (sevFilter === 'ALL' || p.severity === sevFilter) &&
         (typeFilter === 'ALL' || p.path_type === typeFilter)
     ), [paths, sevFilter, typeFilter])
 
+    // Severity counts for the chips (respect the technique filter only, so chips stay meaningful)
+    const sevCounts = useMemo(() => {
+        const c: Record<string, number> = { ALL: 0, Critical: 0, High: 0, Medium: 0, Low: 0 }
+        paths.forEach(p => {
+            if (typeFilter !== 'ALL' && p.path_type !== typeFilter) return
+            c.ALL++
+            if (p.severity in c) c[p.severity]++
+        })
+        return c
+    }, [paths, typeFilter])
+
+    const activeProfile = profiles.find(pr => pr.id === profile)
+
+    const lookups = useMemo<Lookups>(() => {
+        const dcs = new Set<string>(), hvts = new Set<string>()
+        for (const n of session?.graph?.nodes ?? []) {
+            const names = [n.sam, n.label].filter(Boolean).map(x => String(x).toUpperCase())
+            if (n.is_domain_controller) names.forEach(x => dcs.add(x))
+            if (n.is_hvt) names.forEach(x => hvts.add(x))
+        }
+        return { isDC: name => dcs.has(name.toUpperCase()), isHvt: name => hvts.has(name.toUpperCase()) }
+    }, [session])
+
     return (
-        <div className="flex gap-5 h-[calc(100vh-3rem)]">
-            {/* Left: list */}
-            <div className="w-80 flex-shrink-0 flex flex-col">
-                <div className="flex items-center justify-between mb-3">
-                    <h2 className="text-lg font-semibold text-ink">Attack Paths</h2>
-                    <span className="text-xs text-ink-muted">{filtered.length} paths</span>
-                </div>
+        <div className="flex flex-col lg:flex-row gap-5 lg:gap-6 lh-fill font-sans">
+            <A04Styles />
+
+            {/* ── Left: list ─────────────────────────────────── */}
+            <aside className="w-full lg:w-[340px] xl:w-[372px] flex-shrink-0 flex flex-col min-h-0">
+                <header className="animate-lh-rise mb-5">
+                    <p className="lh-label lh-eyebrow"><Route size={12} className="text-accent" /> Investigation</p>
+                    <div className="flex items-end justify-between">
+                        <h1 className="lh-page-title">Attack paths</h1>
+                        <div className="text-right leading-none">
+                            <AnimatedNumber value={filtered.length} className="text-[28px] text-ink" />
+                            <span className="ml-1.5 text-[12px] text-ink-muted">of {paths.length}</span>
+                        </div>
+                    </div>
+                </header>
+
+                {/* Attacker profile */}
+                <section className="animate-lh-rise mb-4" style={{ animationDelay: '60ms' }}>
+                    <p className="lh-label mb-2">Rank as attacker</p>
+                    <Segmented
+                        size="sm"
+                        fill
+                        className="!grid grid-cols-2"
+                        value={profile}
+                        onChange={setProfile}
+                        options={profiles.map(pr => ({ id: pr.id, label: pr.label, title: pr.description }))}
+                    />
+                    <p key={profile} className="animate-lh-fade text-[12px] text-ink-muted mt-2 leading-relaxed min-h-[36px]">
+                        {activeProfile?.description}
+                    </p>
+                    {profileError && (
+                        <p className="flex items-center gap-1.5 text-[12px] mt-1 text-accent">
+                            <AlertTriangle size={12} /> {profileError}
+                        </p>
+                    )}
+                </section>
 
                 {/* Filters */}
-                <div className="flex gap-2 mb-3">
-                    <div className="relative flex-1">
-                        <Filter size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-muted" />
-                        <select
-                            value={sevFilter}
-                            onChange={e => setSevFilter(e.target.value)}
-                            className="input pl-7 text-xs py-1.5 appearance-none"
-                        >
-                            {SEVERITIES.map(s => <option key={s} value={s}>{s === 'ALL' ? 'All Severities' : s}</option>)}
-                        </select>
+                <section className="animate-lh-rise mb-4 space-y-2.5" style={{ animationDelay: '120ms' }}>
+                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter by severity">
+                        {SEVERITIES.map(s => {
+                            const on = sevFilter === s
+                            const c = s === 'ALL' ? '#ECECF1' : sevColor(s)
+                            return (
+                                <button
+                                    key={s}
+                                    onClick={() => setSevFilter(s)}
+                                    aria-pressed={on}
+                                    className={clsx('inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-all duration-200',
+                                        on ? 'text-ink' : 'border-bg-border bg-bg-card text-ink-muted hover:text-ink hover:border-[#2A2A33]')}
+                                    style={on ? { borderColor: `${c}66`, background: `${c}14` } : undefined}
+                                >
+                                    {s !== 'ALL' && <span className="h-1.5 w-1.5 rounded-full" style={{ background: c }} />}
+                                    {s === 'ALL' ? 'All' : s}
+                                    <span className="font-mono text-[11px] text-ink-faint tabular-nums">{sevCounts[s] ?? 0}</span>
+                                </button>
+                            )
+                        })}
                     </div>
-                    <select
-                        value={typeFilter}
-                        onChange={e => setTypeFilter(e.target.value)}
-                        className="input text-xs py-1.5 appearance-none"
-                    >
-                        {ALL_TYPES.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
-                    </select>
-                </div>
+                    <div className="relative">
+                        <Layers size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint pointer-events-none" />
+                        <select
+                            value={typeFilter}
+                            onChange={e => setTypeFilter(e.target.value)}
+                            aria-label="Filter by technique"
+                            className="w-full appearance-none rounded-md border border-bg-border bg-bg-card pl-8 pr-8 py-2 text-[12.5px] text-ink-subtle outline-none transition-colors hover:border-[#2A2A33] focus:border-accent-border"
+                        >
+                            {ALL_TYPES.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
+                        </select>
+                        <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-ink-faint pointer-events-none" />
+                    </div>
+                </section>
 
                 {/* Cards */}
-                <div className="flex-1 overflow-y-auto space-y-2 pr-1">
-                    {filtered.map((p, i) => (
-                        <button
-                            key={i}
-                            onClick={() => setSelected(p)}
-                            className={clsx(
-                                'w-full text-left card-sm cursor-pointer transition-colors hover:border-bg-border/80',
-                                selected === p && 'border-accent/50 bg-accent-muted'
-                            )}
-                        >
-                            <div className="flex items-center gap-2 mb-1.5">
-                                <SevBadge sev={p.severity} />
-                                <PathTypeBadge pathType={p.path_type} />
-                                <span className="ml-auto text-[10px] text-ink-muted">
-                                    {p.length === 0 ? 'Config' : `${p.length} hop${p.length !== 1 ? 's' : ''}`}
-                                </span>
-                            </div>
-                            <div className="flex items-center gap-1.5 mb-1">
-                                <span className="text-xs font-mono font-semibold text-blue-400">{p.source}</span>
-                                <ChevronRight size={10} className="text-ink-muted" />
-                                <span className="text-xs font-mono font-semibold text-red-400">{p.target}</span>
-                            </div>
-                            <p className="text-[11px] text-ink-muted line-clamp-2 leading-relaxed">{p.description}</p>
-                            {p.mitre_techniques?.length > 0 && (
-                                <div className="flex gap-1 mt-1.5 flex-wrap">
-                                    {p.mitre_techniques.slice(0, 2).map(t => (
-                                        <span key={t.id} className="badge-mitre">{t.id}</span>
-                                    ))}
+                <div className="flex-1 min-h-0 max-h-[46vh] lg:max-h-none overflow-y-auto space-y-2 pr-1 -mr-1 pb-4">
+                    {filtered.map((p, i) => {
+                        const isSel = selected === p
+                        const sc = sevColor(p.severity)
+                        const src = nodeStyle(p.edges?.[0]?.from_type ?? 'User')
+                        return (
+                            <button
+                                key={`${profile}-${sevFilter}-${typeFilter}-${i}`}
+                                onClick={() => { setSelected(p) }}
+                                className={clsx(
+                                    'group animate-lh-rise relative w-full text-left rounded-xl border p-4 pl-[18px] transition-all duration-200 overflow-hidden',
+                                    isSel
+                                        ? 'border-accent-border bg-accent-deep shadow-glow'
+                                        : 'border-bg-border bg-bg-card hover:border-[#2A2A33] hover:bg-bg-raised',
+                                )}
+                                style={{ animationDelay: `${Math.min(i, 14) * 40}ms` }}
+                            >
+                                <span className={clsx('absolute left-0 top-3 bottom-3 w-[3px] rounded-r-full transition-opacity',
+                                    isSel ? 'opacity-100' : 'opacity-50 group-hover:opacity-80')}
+                                    style={{ background: isSel ? CRIMSON : sc }} />
+                                <div className="flex items-center gap-2 mb-2.5 flex-wrap">
+                                    <SeverityBadge level={p.severity} />
+                                    <PathTypeBadge pathType={p.path_type} />
                                 </div>
-                            )}
-                        </button>
-                    ))}
+                                <div className="flex items-center gap-2 mb-2 text-[11.5px]">
+                                    {p.ease && (
+                                        <span className="font-semibold" style={{ color: easeHue(p.ease) }}>{p.ease}</span>
+                                    )}
+                                    {p.ease && <span className="text-ink-faint">·</span>}
+                                    <span className="text-ink-muted">
+                                        {p.length === 0 ? 'Configuration risk' : `${p.length} hop${p.length !== 1 ? 's' : ''}`}
+                                    </span>
+                                    {p.profile_score != null && profile !== 'balanced' && (
+                                        <span className="ml-auto font-mono text-[11px] text-ink-muted rounded border border-bg-border px-1.5 py-0.5">
+                                            score <span className="text-ink">{p.profile_score}</span>
+                                        </span>
+                                    )}
+                                </div>
+                                <div className="flex items-center gap-2 mb-2 min-w-0">
+                                    <span className="font-mono text-[12.5px] font-semibold truncate max-w-[45%]" style={{ color: src.fg }}>{p.source}</span>
+                                    <ArrowRight size={12} className={clsx('flex-shrink-0', isSel ? 'text-accent' : 'text-ink-faint')} />
+                                    <span className="font-mono text-[12.5px] font-semibold truncate" style={{ color: '#FF6B79' }}>{p.target}</span>
+                                </div>
+                                <p className="text-[12px] text-ink-muted line-clamp-2 leading-relaxed">{p.description}</p>
+                                {p.mitre_techniques?.length > 0 && (
+                                    <div className="flex gap-1.5 mt-3 flex-wrap">
+                                        {p.mitre_techniques.slice(0, 3).map(t => <MitreChip key={t.id} id={t.id} />)}
+                                        {p.mitre_techniques.length > 3 && (
+                                            <span className="text-[11px] font-mono text-ink-faint self-center">+{p.mitre_techniques.length - 3}</span>
+                                        )}
+                                    </div>
+                                )}
+                            </button>
+                        )
+                    })}
                     {filtered.length === 0 && (
-                        <div className="flex flex-col items-center justify-center h-40 text-ink-muted text-sm">
-                            No paths match filter
+                        <div className="animate-lh-fade flex flex-col items-center justify-center h-44 rounded-xl border border-dashed border-bg-border text-center px-6">
+                            <Crosshair size={18} className="text-ink-faint" />
+                            <p className="mt-2 text-[13px] text-ink-subtle">No paths match these filters</p>
+                            <p className="mt-0.5 text-[12px] text-ink-faint">Try a different severity or technique.</p>
                         </div>
                     )}
                 </div>
-            </div>
+            </aside>
 
-            {/* Right: detail */}
-            <div className="flex-1 min-w-0 overflow-y-auto flex flex-col gap-3">
+            {/* ── Right: detail ──────────────────────────────── */}
+            <main className="flex-1 min-w-0 lg:overflow-y-auto flex flex-col gap-4 pb-6">
                 {selected ? (
-                    <>
+                    <div key={selected.chain + profile} className="flex flex-col gap-4">
                         {/* Header + Description */}
-                        <div className="card">
-                            <div className="flex items-start gap-3 mb-3">
-                                <SevBadge sev={selected.severity} />
-                                <PathTypeBadge pathType={selected.path_type} />
-                                <span className="ml-auto text-xs text-ink-muted">
-                                    {selected.length === 0 ? 'Configuration Risk' : `${selected.length}-hop path`}
-                                </span>
-                            </div>
-                            <p className="text-sm text-ink-subtle leading-relaxed">{selected.description}</p>
-                        </div>
-
-                        {/* Side-by-side: Attack Chain (left) + Path Graph (right) */}
-                        <div className="flex gap-3 min-h-[260px]">
-                            {/* Left: Attack Chain */}
-                            <div className="card flex-1 min-w-0 flex flex-col">
-                                <p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted mb-3">
-                                    Attack Chain
-                                </p>
-                                <div className="flex-1 flex items-center">
-                                    {selected.edges?.length > 0 ? (
-                                        <KillChain edges={selected.edges} />
-                                    ) : (
-                                        <div className="kc-node border-yellow-500/50 text-yellow-400">
-                                            <span className="kc-node-type">Object</span>
-                                            <span className="kc-node-name">{selected.source || selected.target}</span>
-                                        </div>
-                                    )}
+                        <section className="lh-panel animate-lh-rise relative overflow-hidden p-4 sm:p-6">
+                            <div className="pointer-events-none absolute inset-x-0 top-0 h-px"
+                                style={{ background: `linear-gradient(90deg, transparent, ${sevColor(selected.severity)}AA, transparent)` }} />
+                            <div className="flex flex-wrap items-start gap-4">
+                                <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-2 flex-wrap mb-3">
+                                        <SeverityBadge level={selected.severity} />
+                                        <PathTypeBadge pathType={selected.path_type} />
+                                        <span className="font-mono text-[11px] text-ink-muted rounded-md border border-bg-border px-2 py-[3px]">
+                                            {selected.length === 0 ? 'Configuration risk' : `${selected.length}-hop path`}
+                                        </span>
+                                        {selected.ease && (
+                                            <span className="text-[11.5px] font-semibold" style={{ color: easeHue(selected.ease) }}>
+                                                {selected.ease} for attacker
+                                            </span>
+                                        )}
+                                    </div>
+                                    <h2 className="flex items-center gap-2.5 flex-wrap font-mono text-[17px] font-semibold leading-snug">
+                                        <span style={{ color: nodeStyle(selected.edges?.[0]?.from_type ?? 'User').fg }}>{selected.source}</span>
+                                        <ArrowRight size={16} className="text-accent" />
+                                        <span style={{ color: '#FF6B79' }}>{selected.target}</span>
+                                    </h2>
+                                    <p className="mt-3 text-[14px] text-ink-subtle leading-relaxed max-w-3xl">{selected.description}</p>
                                 </div>
                             </div>
+                        </section>
 
-                            {/* Right: Interactive Cytoscape Graph */}
-                            {selected.edges?.length > 0 && (
-                                <div className="flex-1 min-w-0">
-                                    <PathGraph edges={selected.edges} />
-                                </div>
-                            )}
-                        </div>
-
-                        {/* MITRE ATT&CK */}
-                        {selected.mitre_techniques?.length > 0 && (
-                            <div className="card">
-                                <p className="text-[10px] font-semibold uppercase tracking-wide text-ink-muted mb-3">
-                                    MITRE ATT&amp;CK
-                                </p>
-                                <div className="space-y-2">
-                                    {selected.mitre_techniques.map(t => (
-                                        <a
-                                            key={t.id}
-                                            href={t.url}
-                                            target="_blank"
-                                            rel="noreferrer"
-                                            className="flex items-start gap-3 p-2.5 rounded-md bg-bg-raised border border-bg-border hover:border-purple-500/30 transition-colors group"
-                                        >
-                                            <span className="badge-mitre mt-0.5">{t.id}</span>
-                                            <div className="min-w-0">
-                                                <p className="text-sm font-medium text-ink group-hover:text-purple-300 transition-colors">
-                                                    {t.name}
-                                                </p>
-                                                <p className="text-xs text-ink-muted mt-0.5">{t.tactic}</p>
-                                                <p className="text-xs text-ink-subtle mt-1 line-clamp-2">{t.description}</p>
-                                            </div>
-                                        </a>
-                                    ))}
-                                </div>
-                            </div>
+                        {selectedIndex >= 0 && (
+                            <PathWalkthrough key={selectedIndex} pathIndex={selectedIndex} lookups={lookups} severity={selected.severity} />
                         )}
-                    </>
+
+                            {/* MITRE ATT&CK */}
+                            {selected.mitre_techniques?.length > 0 && (
+                                <section className="lh-panel animate-lh-rise p-6" style={{ animationDelay: '180ms' }}>
+                                    <header className="flex items-center gap-3 mb-4">
+                                        <h3 className="lh-label">MITRE ATT&amp;CK</h3>
+                                        <span className="font-mono text-[11px] text-ink-faint">{selected.mitre_techniques.length} technique{selected.mitre_techniques.length !== 1 ? 's' : ''}</span>
+                                    </header>
+                                    <div className="grid gap-2.5 lg:grid-cols-2 lh-stagger">
+                                        {selected.mitre_techniques.map(t => (
+                                            <a
+                                                key={t.id}
+                                                href={t.url}
+                                                target="_blank"
+                                                rel="noreferrer"
+                                                className="group flex items-start gap-3 rounded-lg border border-bg-border bg-bg-raised p-3.5 transition-colors hover:border-accent-border"
+                                            >
+                                                <MitreChip id={t.id} />
+                                                <div className="min-w-0 flex-1">
+                                                    <p className="flex items-center gap-1.5 text-[13.5px] font-semibold text-ink group-hover:text-accent transition-colors">
+                                                        {t.name}
+                                                        <ExternalLink size={11} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+                                                    </p>
+                                                    <p className="text-[11px] font-mono uppercase tracking-[0.12em] text-ink-faint mt-0.5">{t.tactic}</p>
+                                                    <p className="text-[12.5px] text-ink-muted mt-1.5 line-clamp-2 leading-relaxed">{t.description}</p>
+                                                </div>
+                                            </a>
+                                        ))}
+                                    </div>
+                                </section>
+                            )}
+                    </div>
                 ) : (
-                    <div className="flex-1 card flex flex-col items-center justify-center text-ink-muted">
-                        <GitForkIcon />
-                        <p className="mt-3 text-sm">Select an attack path from the list</p>
+                    <div className="lh-panel animate-lh-fade flex-1 flex flex-col items-center justify-center text-center p-10">
+                        <div className="relative flex h-14 w-14 items-center justify-center rounded-xl border border-accent-border bg-accent-deep">
+                            <span className="absolute inset-0 rounded-xl animate-lh-ping" style={{ background: 'rgba(255,77,94,0.10)' }} />
+                            <GitForkIcon />
+                        </div>
+                        <p className="mt-5 font-display text-[18px] font-semibold text-ink">Pick a path to investigate</p>
+                        <p className="mt-1.5 text-[13px] text-ink-muted max-w-sm leading-relaxed">
+                            Select an attack path from the list to see the full chain, how an attacker would walk it,
+                            and what defenders would see at each step.
+                        </p>
                     </div>
                 )}
-            </div>
+            </main>
         </div>
     )
 }
 
 function GitForkIcon() {
     return (
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-            strokeLinecap="round" strokeLinejoin="round" className="opacity-30">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#FF4D5E" strokeWidth="2"
+            strokeLinecap="round" strokeLinejoin="round" className="relative">
             <circle cx="12" cy="18" r="3" /><circle cx="6" cy="6" r="3" /><circle cx="18" cy="6" r="3" />
             <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" /><line x1="12" y1="12" x2="12" y2="15" />
         </svg>
